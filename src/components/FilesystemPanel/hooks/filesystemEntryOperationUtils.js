@@ -12,6 +12,17 @@ export function getPathName(path) {
   return separatorIndex >= 0 ? trimmedPath.slice(separatorIndex + 1) : trimmedPath;
 }
 
+// `path` with its name, as getPathName gives it, replaced by `newName`. Spaces stay: the folder
+// part is kept exactly as written, and a new name may start with one (joinPath would trim it).
+export function replacePathName(path, newName) {
+  const trimmedPath = path.replace(/[\\/]+$/, "");
+  const separatorIndex = Math.max(
+    trimmedPath.lastIndexOf("\\"),
+    trimmedPath.lastIndexOf("/"),
+  );
+  return `${trimmedPath.slice(0, separatorIndex + 1)}${newName}`;
+}
+
 export function joinPath(directoryPath, pathName) {
   if (typeof directoryPath !== "string" || typeof pathName !== "string") return "";
   const trimmedDirectoryPath = directoryPath.trim().replace(/[\\/]+$/, "");

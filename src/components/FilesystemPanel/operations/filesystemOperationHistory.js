@@ -18,8 +18,8 @@ export function getPaneHistory(paneKey) {
 }
 
 // Puts the entry of an operation where the operation started: on top of `undoAtStart`, the undo
-// stack as it was then. Renames run at once, also while an operation runs, so one made meanwhile
-// stays above it and Ctrl+Z undoes that first.
+// stack as it was then. An inline rename runs at once, also while an operation runs, so one made
+// meanwhile stays above it and Ctrl+Z undoes that first.
 export function addUndoEntry(history, entry, undoAtStart = history.undo) {
   // At the bottom when the stack was empty then: indexOf(undefined) is -1.
   const index = history.undo.indexOf(undoAtStart.at(-1)) + 1;
@@ -44,19 +44,31 @@ export function pushMoveHistoryEntry(paneKey, { movedItems, removedFolders }, un
   }, undoAtStart);
 }
 
-// Compared exactly, so a case-only rename ('a.txt' -> 'A.txt') can be undone too.
+// `groups`: the steps rename_groups did, group by group, in order, as { sourcePath,
+// destinationPath }, temporary names included; undo replays them backwards. `undoAtStart` as for
+// a move.
+export function pushRenameGroupsHistoryEntry(paneKey, groups, undoAtStart) {
+  if (groups.length === 0) return;
+  pushHistoryEntry(paneKey, { kind: "rename", groups }, undoAtStart);
+}
+
+// An inline rename: one group of one step. Compared exactly, so a case-only rename ('a.txt' ->
+// 'A.txt') can be undone too.
 export function pushRenameHistoryEntry(paneKey, sourcePath, destinationPath) {
   if (sourcePath === destinationPath) return;
-  pushHistoryEntry(paneKey, {
-    kind: "rename",
-    items: [{ sourcePath, destinationPath }],
-  });
+  pushRenameGroupsHistoryEntry(paneKey, [[{ sourcePath, destinationPath }]]);
 }
 
 // Swaps an undo or redo entry for what is left of it. By identity, not pop(): a rename in the pane
 // may have landed on top while the entry's items moved.
 export function replaceHistoryEntry(entries, entry, remainingEntries) {
   return entries.flatMap((candidate) => (candidate === entry ? remainingEntries : [candidate]));
+}
+
+// Whether the pane's history is still kept: forgetPaneHistories drops those of panes that left the
+// window, and a pane gets one once it reads it.
+export function hasPaneHistory(paneKey) {
+  return paneHistories.has(paneKey);
 }
 
 // Keeps the histories of the listed pane keys only, e.g. of the panes still in the window. An

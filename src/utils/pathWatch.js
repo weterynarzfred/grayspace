@@ -34,40 +34,48 @@ export function isPathInsideRoot(path, rootPath) {
   return normalizedPath === normalizedRootPath || normalizedPath.startsWith(`${normalizedRootPath}/`);
 }
 
-// Any case and either separator, as Windows compares, but unlike normalizePathForComparison it
-// keeps trailing spaces (a name may end in one, and 'X ' is not 'X') and device prefixes (a step
-// and a path written in different forms don't match, rather than being cut in the wrong place).
-const toRemapKey = (path) => path.replace(/[\\/]+$/, "").replaceAll("\\", "/").toLowerCase();
+// A key to compare paths by: any case and either separator, as Windows compares, but unlike
+// normalizePathForComparison it keeps trailing spaces (a name may end in one, and 'X ' is not
+// 'X') and device prefixes (a step and a path written in different forms don't match, rather
+// than being cut in the wrong place).
+export const toPathKey = (path) => path.replace(/[\\/]+$/, "").replaceAll("\\", "/").toLowerCase();
 
 // A function that moves a path along renames done in order, given as { sourcePath,
 // destinationPath } steps: a path at or under a step's source moves to its destination, and the
 // rest of the path keeps its case. Each step sees the path as the steps before it left it, so a
-// temp-name swap (a -> T, b -> a, T -> b) is applied once. A path neither renamed nor inside a
-// renamed folder comes back as it is without walking the steps, since callers pass every path
-// they hold (the tree its whole cache).
+// temp-name swap (a -> T, b -> a, T -> b) is applied once. The steps that apply are looked up by
+// the keys of the path and its folders instead of walking every step: callers pass every path
+// they hold (the tree its whole cache), and a bulk rename can bring thousands of steps.
 export function createPathRemapper(steps) {
-  const sourceKeys = steps.map((step) => toRemapKey(step.sourcePath));
-  const sourceKeySet = new Set(sourceKeys);
-  const isRenamedOrInsideRenamed = (pathKey) => {
-    let ancestor = pathKey;
-    while (ancestor) {
-      if (sourceKeySet.has(ancestor)) return true;
-      ancestor = ancestor.slice(0, Math.max(0, ancestor.lastIndexOf("/")));
+  const remapFrom = createPartialPathRemapper(steps);
+  // One argument, so it can go straight to Array.map, which passes the index second.
+  return (path) => remapFrom(path, 0);
+}
+
+// As createPathRemapper, but its function also takes the index of the first step to apply, for a
+// path written after the steps before it ran.
+export function createPartialPathRemapper(steps) {
+  const stepIndicesBySourceKey = Map.groupBy(steps.keys(), (index) => toPathKey(steps[index].sourcePath));
+  // The first step after `afterIndex` whose source is the path or a folder above it, or Infinity.
+  const findNextStepIndex = (pathKey, afterIndex) => {
+    let nextIndex = Infinity;
+    let key = pathKey;
+    while (key) {
+      const index = stepIndicesBySourceKey.get(key)?.find((stepIndex) => stepIndex > afterIndex) ?? Infinity;
+      nextIndex = Math.min(nextIndex, index);
+      key = key.slice(0, Math.max(0, key.lastIndexOf("/")));
     }
-    return false;
+    return nextIndex;
   };
 
-  return (path) => {
-    let pathKey = toRemapKey(path);
-    if (!isRenamedOrInsideRenamed(pathKey)) return path;
-
+  return (path, firstStepIndex) => {
     let remappedPath = path;
-    steps.forEach(({ sourcePath, destinationPath }, index) => {
-      const sourceKey = sourceKeys[index];
-      if (pathKey !== sourceKey && !pathKey.startsWith(`${sourceKey}/`)) return;
+    let index = findNextStepIndex(toPathKey(path), firstStepIndex - 1);
+    while (index < steps.length) {
+      const { sourcePath, destinationPath } = steps[index];
       remappedPath = `${destinationPath}${remappedPath.slice(sourcePath.length)}`;
-      pathKey = toRemapKey(remappedPath);
-    });
+      index = findNextStepIndex(toPathKey(remappedPath), index);
+    }
     return remappedPath;
   };
 }
@@ -75,7 +83,8 @@ export function createPathRemapper(steps) {
 export function getParentDirectoryPath(path) {
   if (typeof path !== "string") return "";
 
-  const normalizedPath = path.trim().replace(/[\\/]+$/, "");
+  // Not trimmed: a name may be all whitespace (Explorer takes Alt+0160 as a folder name).
+  const normalizedPath = path.replace(/[\\/]+$/, "");
   if (!normalizedPath) return "";
 
   const separatorIndex = Math.max(

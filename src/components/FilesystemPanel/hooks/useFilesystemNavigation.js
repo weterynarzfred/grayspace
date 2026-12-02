@@ -116,6 +116,7 @@ export default function useFilesystemNavigation(
     copyEntries,
     importExternalPaths,
     deleteEntries,
+    bulkRenameEntries,
     undoEntries,
     redoEntries,
   } = useFilesystemQueuedOperations({ tabId, paneKey, openChoice, pushNotification });
@@ -176,6 +177,7 @@ export default function useFilesystemNavigation(
     deleteEntries,
     importExternalPaths,
     renameEntry,
+    bulkRenameEntries,
     createTextFile,
     createFolder,
     undoEntries,

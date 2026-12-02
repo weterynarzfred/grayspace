@@ -588,7 +588,7 @@ describe("commandRegistry", () => {
     })).toBe(true);
   });
 
-  it("evaluates planned filesystem command predicates against filesystem context", () => {
+  it("evaluates filesystem command predicates against filesystem context", () => {
     const bulkRenameCommand = COMMANDS.find(command => command.id === "filesystem.bulkRename");
     const filterCommand = COMMANDS.find(command => command.id === "filesystem.filterCurrentFolder");
     const searchCommand = COMMANDS.find(command => command.id === "filesystem.searchCurrentSubtree");
@@ -601,7 +601,17 @@ describe("commandRegistry", () => {
     expect(bulkRenameCommand.when({
       activePanelType: "Filesystem",
       isFilesystemBrowsing: true,
+      selectedPaths: ["C:\\one.txt"],
+    })).toBe(false);
+    expect(bulkRenameCommand.when({
+      activePanelType: "Filesystem",
+      isFilesystemBrowsing: true,
       selectedPaths: [],
+    })).toBe(false);
+    expect(bulkRenameCommand.when({
+      activePanelType: "Filesystem",
+      isFilesystemBrowsing: false,
+      selectedPaths: ["C:\\one.txt", "C:\\two.txt"],
     })).toBe(false);
 
     expect(filterCommand.when({
@@ -621,6 +631,53 @@ describe("commandRegistry", () => {
       activePanelType: "Filesystem",
       isFilesystemBrowsing: false,
     })).toBe(false);
+  });
+
+  it("offers bulk rename in the palette and on selected entries for two or more items, never as a shortcut", () => {
+    const filesystemContext = {
+      activeTabId: "tab-1",
+      activePaneId: "pane-1",
+      activePanelType: "Filesystem",
+      isFilesystemBrowsing: true,
+    };
+    const twoPaths = ["C:\\one.txt", "C:\\two.txt"];
+    const commandIds = (trigger, context) => getCommandIds(getCommandsForTrigger(trigger, {
+      ...filesystemContext,
+      ...context,
+    }));
+    const entryTarget = { targetType: "file", targetScope: "tree-entry" };
+    const bulkRenameCommand = COMMANDS.find(command => command.id === "filesystem.bulkRename");
+
+    expect(formatCommandState(bulkRenameCommand)).toBe("Active");
+    expect(formatCommandWhen(bulkRenameCommand)).toContain("hasMultipleSelectedEntries()");
+
+    const paletteIds = commandIds("palette", { selectedPaths: twoPaths });
+    expect(paletteIds).toContain("filesystem.bulkRename");
+    expect(paletteIds).not.toContain("filesystem.renameSelected");
+    expect(commandIds("palette", { selectedPaths: ["C:\\one.txt"] })).not.toContain("filesystem.bulkRename");
+    // The same path twice is one item.
+    expect(commandIds("palette", { selectedPaths: ["C:\\one.txt", "C:\\one.txt"] }))
+      .not.toContain("filesystem.bulkRename");
+    expect(commandIds("palette", { selectedPaths: twoPaths, activePanelType: "Terminal" }))
+      .not.toContain("filesystem.bulkRename");
+
+    expect(commandIds("context-menu", { ...entryTarget, selectedPaths: twoPaths })).toContain("filesystem.bulkRename");
+    expect(commandIds("context-menu", { targetType: "folder", targetScope: "tree-entry", selectedPaths: twoPaths }))
+      .toContain("filesystem.bulkRename");
+    expect(commandIds("context-menu", { ...entryTarget, selectedPaths: ["C:\\one.txt"] }))
+      .not.toContain("filesystem.bulkRename");
+    expect(commandIds("context-menu", { targetType: "panel", targetPanelType: "Filesystem", selectedPaths: twoPaths }))
+      .not.toContain("filesystem.bulkRename");
+
+    // F2 goes to renameSelected, whose handler in the pane opens bulk rename.
+    expect(commandIds("shortcut", { selectedPaths: twoPaths })).not.toContain("filesystem.bulkRename");
+    const f2 = { key: "F2", ctrlKey: false, shiftKey: false, altKey: false, metaKey: false };
+    expect(isCommandShortcutMatch("filesystem.bulkRename", f2)).toBe(false);
+    expect(isCommandShortcutMatch("filesystem.renameSelected", f2)).toBe(true);
+
+    // Right after Rename, so menus list it in Rename's place.
+    const renameIndex = COMMANDS.findIndex(command => command.id === "filesystem.renameSelected");
+    expect(COMMANDS[renameIndex + 1]).toBe(bulkRenameCommand);
   });
 
   it("keeps run-script command predicate disabled by default", () => {

@@ -57,7 +57,19 @@ export default function useVirtualizedEntryWindow({
   scrollContainerRef = undefined,
   listStartAnchorRef = undefined,
 }) {
-  const [windowState, setWindowState] = useState(getFullWindowState(itemCount));
+  // Until the first recompute measures the view: at most maxVisibleRows from the top. Mounting
+  // every row of a long list first takes most of a second at 5000 rows.
+  const [windowState, setWindowState] = useState(() => {
+    if (!isEnabled) return getFullWindowState(itemCount);
+    const endIndex = Math.min(itemCount, maxVisibleRows);
+    return {
+      startIndex: 0,
+      endIndex,
+      topSpacerHeight: 0,
+      bottomSpacerHeight: getRowTop(itemCount, rowHeightPx, rowOffsetsPx)
+        - getRowTop(endIndex, rowHeightPx, rowOffsetsPx),
+    };
+  });
   const frameRef = useRef(null);
 
   const setStateIfChanged = useCallback((nextState) => {

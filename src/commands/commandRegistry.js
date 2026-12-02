@@ -132,6 +132,10 @@ function hasSingleRenameableSelection(context) {
   return getSelectedEntryPaths(context).length === 1;
 }
 
+function hasMultipleSelectedEntries(context) {
+  return getSelectedEntryPaths(context).length > 1;
+}
+
 function hasSingleDirectorySelection(context) {
   const selectedEntryPaths = getSelectedEntryPaths(context);
   if (selectedEntryPaths.length !== 1) return false;
@@ -444,6 +448,17 @@ export const COMMANDS = [
       && !event.metaKey
       && event.key === "F2",
   },
+  // F2 has no trigger here: it runs renameSelected in the pane, which opens bulk rename when it
+  // shows several selected items. App's saved selection can't tell (it lags, and keeps hidden ones).
+  {
+    id: COMMAND_IDS.FILESYSTEM_BULK_RENAME,
+    title: "Bulk Rename Selected Entries",
+    shortcut: "F2 (multiple selection)",
+    triggers: ["palette", "context-menu"],
+    scope: "filesystem",
+    whenText: "((activePanelType === \"Filesystem\" && isFilesystemBrowsing) || ((targetType === \"file\" || targetType === \"folder\") && targetScope === \"tree-entry\")) && hasMultipleSelectedEntries()",
+    when: context => isFilesystemCommandContext(context) && hasMultipleSelectedEntries(context),
+  },
   {
     id: COMMAND_IDS.TAB_SWITCH_NEXT,
     title: "Switch to Next Tab",
@@ -529,20 +544,6 @@ export const COMMANDS = [
     state: "planned",
     whenText: "hasActivePane()",
     when: hasActivePane,
-  },
-  {
-    id: COMMAND_IDS.FILESYSTEM_BULK_RENAME,
-    title: "Bulk Rename Selected Entries",
-    shortcut: "F2 (multiple selection)",
-    triggers: [],
-    scope: "filesystem",
-    state: "planned",
-    whenText: "activePanelType === \"Filesystem\" && isFilesystemBrowsing && hasSelectedEntries()",
-    when: (context) => (
-      isFilesystemPanelActive(context)
-      && isFilesystemBrowsing(context)
-      && hasSelectedEntries(context)
-    ),
   },
   {
     id: COMMAND_IDS.FILESYSTEM_FILTER_CURRENT_FOLDER,

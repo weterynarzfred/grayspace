@@ -8,6 +8,7 @@ import {
   startFilesystemOperationNow,
 } from "../operations/filesystemOperationQueue";
 import { runCopy, runDelete, runMove } from "../operations/filesystemOperationRunners";
+import { runBulkRename } from "../operations/filesystemRenameRunners";
 import { getPathName } from "./filesystemEntryOperationUtils";
 
 function describeItems(paths) {
@@ -19,9 +20,10 @@ function describeTransfer(verb, sourcePaths, destinationDir) {
   return `${verb} ${describeItems(sourcePaths)} to "${getPathName(destinationDir)}"`;
 }
 
-// The pane's copies, moves, imports, deletes, undos and redos, run one at a time as operations of
-// its tab (filesystemOperationQueue). Each resolves with the operation's outcome once it ran, or
-// "dropped" when it was taken back before; none rejects, since the runners show their own errors.
+// The pane's copies, moves, imports, deletes, bulk renames, undos and redos, run one at a time as
+// operations of its tab (filesystemOperationQueue). Each resolves with the operation's outcome once
+// it ran, or "dropped" when it was taken back before; none rejects, since the runners show their
+// own errors.
 // The runners get only paths, the pane's history key and the window's notification functions:
 // the pane may have remounted by the time its operation runs or finishes.
 export default function useFilesystemQueuedOperations({ tabId, paneKey, openChoice, pushNotification }) {
@@ -56,6 +58,13 @@ export default function useFilesystemQueuedOperations({ tabId, paneKey, openChoi
     run: (operation) => runDelete(operation, { paths, pushNotification }),
   }), [paneKey, pushNotification, tabId]);
 
+  // `renames`: [{ path, newName }], as the bulk rename dialog checked them.
+  const bulkRenameEntries = useCallback((renames) => enqueueFilesystemOperation(tabId, {
+    label: `Renaming ${describeItems(renames.map((rename) => rename.path))}`,
+    paneKey,
+    run: (operation) => runBulkRename(operation, { renames, openChoice, pushNotification }),
+  }), [openChoice, paneKey, pushNotification, tabId]);
+
   // Ctrl+Z first takes back the pane's newest operation still waiting, which then never runs.
   // Otherwise undo, like redo, starts only while nothing runs in the tab, also ahead of a paused
   // queue. Queued behind a copy, which records no history, it would undo an older move instead.
@@ -83,5 +92,13 @@ export default function useFilesystemQueuedOperations({ tabId, paneKey, openChoi
     });
   }, [paneKey, pushNotification, tabId]);
 
-  return { moveEntries, copyEntries, importExternalPaths, deleteEntries, undoEntries, redoEntries };
+  return {
+    moveEntries,
+    copyEntries,
+    importExternalPaths,
+    deleteEntries,
+    bulkRenameEntries,
+    undoEntries,
+    redoEntries,
+  };
 }

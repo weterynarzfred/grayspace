@@ -177,6 +177,23 @@ describe("executeCommand", () => {
     });
   });
 
+  it("dispatches bulk rename to the panes", () => {
+    const dispatchSpy = vi.spyOn(window, "dispatchEvent");
+    const context = { source: "context-menu", activePaneId: "pane-1", targetPaneId: "pane-2" };
+
+    const didExecute = executeCommand(COMMAND_IDS.FILESYSTEM_BULK_RENAME, { context });
+
+    expect(didExecute).toBe(true);
+    expect(dispatchSpy).toHaveBeenCalledTimes(1);
+
+    const [event] = dispatchSpy.mock.calls[0];
+    expect(event.type).toBe("grayspace-command");
+    expect(event.detail).toEqual({
+      commandId: COMMAND_IDS.FILESYSTEM_BULK_RENAME,
+      context,
+    });
+  });
+
   it("dispatches filesystem undo command events", () => {
     const dispatchSpy = vi.spyOn(window, "dispatchEvent");
     const context = { source: "shortcut", activePaneId: "pane-1" };

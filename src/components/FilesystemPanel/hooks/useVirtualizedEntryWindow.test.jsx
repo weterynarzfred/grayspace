@@ -97,6 +97,30 @@ describe("useVirtualizedEntryWindow", () => {
     })).toMatchObject({ startIndex: 0, endIndex: 310, topSpacerHeight: 0, bottomSpacerHeight: 100000 - 31000 });
   });
 
+  // What mounts before the first recompute has measured the view. Every row of a long list would
+  // take most of a second at 5000 rows.
+  it.each([
+    ["of one height", 5000, 22, undefined, 4700 * 22],
+    // Line 300 starts at 30000px, and all 1000 lines end at 100000px.
+    ["of different heights by their offsets", 1000, 170, getAlternatingLineOffsets(1000), 100000 - 30000],
+  ])("first renders at most 300 rows %s, from the top", (_, itemCount, rowHeightPx, rowOffsetsPx, bottomSpacerHeight) => {
+    const scrollContainerRef = { current: { scrollTop: 0, clientHeight: 220 } };
+    const renderedWindows = [];
+    renderHook(() => {
+      const entryWindow = useVirtualizedEntryWindow({
+        itemCount,
+        rowHeightPx,
+        rowOffsetsPx,
+        isEnabled: true,
+        scrollContainerRef,
+      });
+      renderedWindows.push(entryWindow);
+      return entryWindow;
+    });
+
+    expect(renderedWindows[0]).toMatchObject({ startIndex: 0, endIndex: 300, topSpacerHeight: 0, bottomSpacerHeight });
+  });
+
   // The first line grows from 30 to 170px (a loading line became tiles), so every later line
   // starts 140px further down: line 49 (4830 + 140px) is now the one at 5100px.
   const GROWN_LINE_OFFSETS_PX = LINE_OFFSETS_PX.map((offset, index) => (index === 0 ? 0 : offset + 140));

@@ -7,6 +7,14 @@ export function getResultLocation(entryPath, rootPath) {
   return parentPath.slice(rootPath.replace(/[\\/]+$/, "").length).replace(/^[\\/]+/, "");
 }
 
+// The entries at `paths`, in the order they are shown, each path once: a search can show an item
+// twice (as a result, and inside an expanded result folder), and its first row counts.
+export function getEntriesInViewOrder(entries, paths) {
+  const pathsLeft = new Set(paths);
+  // delete is true only for the first entry with the path.
+  return entries.filter((entry) => pathsLeft.delete(entry.path));
+}
+
 export function resolveExternalDropDestinationFromPoint(clientPosition, fallbackPath) {
   if (
     !clientPosition

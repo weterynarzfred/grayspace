@@ -358,9 +358,6 @@ export default function useFilesystemPanelInteractions({
     setRenamingPath(path);
     return true;
   }, [isBrowsing, treeData.entryByPath]);
-  const handleBeginRenameSelectedEntry = useCallback(() => (
-    selectedEntryPaths.length === 1 && beginRenameEntry(selectedEntryPaths[0])
-  ), [beginRenameEntry, selectedEntryPaths]);
 
   const handleEntryRenameCancel = useCallback((entryPath) => {
     if (entryPath !== renamingPath) return;
@@ -764,7 +761,6 @@ export default function useFilesystemPanelInteractions({
     handlePanelBackgroundClick,
     handlePanelBackgroundContextMenu,
     beginRenameEntry,
-    handleBeginRenameSelectedEntry,
     handleEntryRenameCancel,
     handleEntryRenameSubmit,
     handleCreateTextFile,

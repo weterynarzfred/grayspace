@@ -30,10 +30,10 @@ describe("resolveShellMenuTarget", () => {
 });
 
 describe("useFilesystemShellMenu", () => {
-  function renderShellMenu() {
+  function renderShellMenu(selectedPaths = ["C:\\photos\\a.jpg"]) {
     const options = {
       currentPath: "C:\\photos",
-      resolveSelectedPaths: () => ["C:\\photos\\a.jpg"],
+      resolveSelectedPaths: () => selectedPaths,
       onOpen: vi.fn(),
       onRename: vi.fn(),
       pushNotification: vi.fn(),
@@ -57,7 +57,7 @@ describe("useFilesystemShellMenu", () => {
       y: 60,
       extended: true,
     });
-    expect(onRename).toHaveBeenCalledWith("C:\\photos\\a.jpg");
+    expect(onRename).toHaveBeenCalledWith(["C:\\photos\\a.jpg"]);
 
     invoke.mockResolvedValueOnce("open");
     await showShellMenu(entryContext);
@@ -69,6 +69,24 @@ describe("useFilesystemShellMenu", () => {
     await showShellMenu({ targetType: "panel", pointerX: 1, pointerY: 2 });
     expect(onOpen).toHaveBeenCalledTimes(1);
     expect(onRename).toHaveBeenCalledTimes(1);
+  });
+
+  it("renames every item the menu was shown for", async () => {
+    const { showShellMenu, onRename } = renderShellMenu(["C:\\photos\\a.jpg", "C:\\photos\\b.jpg"]);
+    invoke.mockResolvedValueOnce("rename");
+
+    await showShellMenu(entryContext);
+
+    expect(onRename).toHaveBeenCalledWith(["C:\\photos\\a.jpg", "C:\\photos\\b.jpg"]);
+  });
+
+  it("renames only the right-clicked item when the selection spans folders", async () => {
+    const { showShellMenu, onRename } = renderShellMenu(["C:\\photos\\a.jpg", "C:\\photos\\2024\\b.jpg"]);
+    invoke.mockResolvedValueOnce("rename");
+
+    await showShellMenu(entryContext);
+
+    expect(onRename).toHaveBeenCalledWith(["C:\\photos\\a.jpg"]);
   });
 
   it("reports a failed menu", async () => {

@@ -244,5 +244,30 @@ pub fn list_directory_page(
   Ok(build_directory_page(&visible_entries, offset, limit))
 }
 
+/// Every name in each folder, hidden ones included, so new names can be checked against them. A
+/// folder that can't be read gives none.
+pub(super) fn folder_names(paths: &[String]) -> Vec<Vec<String>> {
+  paths
+    .iter()
+    .map(|path| {
+      fs::read_dir(path)
+        .and_then(|read_dir| {
+          read_dir
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().to_string()))
+            .collect()
+        })
+        .unwrap_or_default()
+    })
+    .collect()
+}
+
+/// Runs off the main thread, as big folders and network drives can take a while.
+#[tauri::command]
+pub async fn list_folder_names(paths: Vec<String>) -> Result<Vec<Vec<String>>, String> {
+  tauri::async_runtime::spawn_blocking(move || folder_names(&paths))
+    .await
+    .map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests;

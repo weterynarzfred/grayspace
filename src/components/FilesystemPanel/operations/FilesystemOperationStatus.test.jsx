@@ -73,6 +73,21 @@ describe("FilesystemOperationStatus", () => {
     expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
   });
 
+  it("counts a bulk rename's groups as its items, and offers Cancel while it has progress", () => {
+    enqueueGated("Renaming 37 items");
+    render(<FilesystemOperationStatus tabId={TAB_ID} />);
+    const operation = getTabOperations(TAB_ID).running;
+
+    act(() => {
+      setOperationProgress(operation, { kind: "rename", itemsDone: 2, itemsTotal: 36, bytesDone: 0, bytesTotal: 0 });
+    });
+
+    expect(getStatusLine()).toHaveTextContent("Renaming 3 of 36 items...");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(invoke).toHaveBeenCalledWith("filesystem_transfer_cancel", { jobId: operation.id });
+    expect(getStatusLine()).toHaveTextContent("Cancelling...");
+  });
+
   it("counts the waiting operations, lists them in the tooltip and drops them on Cancel queued", () => {
     enqueueGated('Copying "a.txt" to "Archive"');
     enqueueGated('Moving 3 items to "Archive"');
@@ -121,5 +136,12 @@ describe("describeTransferProgress", () => {
       bytesDone: 0,
       bytesTotal: 0,
     })).toBe("Moving...");
+    expect(describeTransferProgress({
+      kind: "rename",
+      itemsDone: 2,
+      itemsTotal: 36,
+      bytesDone: 0,
+      bytesTotal: 0,
+    })).toBe("Renaming 3 of 36 items...");
   });
 });

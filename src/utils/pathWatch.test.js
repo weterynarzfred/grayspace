@@ -1,4 +1,5 @@
 import {
+  createPartialPathRemapper,
   createPathRemapper,
   getParentDirectoryPath,
   isPathInsideRoot,
@@ -46,6 +47,11 @@ describe("pathWatch", () => {
     expect(getParentDirectoryPath("folder/subfolder")).toBe("folder");
     expect(getParentDirectoryPath("no-separator")).toBe("");
     expect(getParentDirectoryPath(42)).toBe("");
+  });
+
+  it("computes the parent of a name that is all whitespace", () => {
+    // Explorer takes Alt+0160 as a whole folder name.
+    expect(getParentDirectoryPath("C:\\Users\\Alice\\\u00A0")).toBe("C:\\Users\\Alice");
   });
 
   describe("createPathRemapper", () => {
@@ -122,6 +128,52 @@ describe("pathWatch", () => {
       expect(prefixed("C:\\cur\\Pictures\\2019")).toBe("C:\\cur\\Pictures\\2019");
       expect(plain("\\\\?\\C:\\cur\\Pictures\\2019")).toBe("\\\\?\\C:\\cur\\Pictures\\2019");
       expect(prefixed("\\\\?\\C:\\cur\\Pictures\\2019")).toBe("\\\\?\\C:\\cur\\Photos\\2019");
+    });
+
+    it("takes the earliest step that applies, at the path or any folder above it", () => {
+      const remap = createPathRemapper([
+        { sourcePath: "C:\\F", destinationPath: "C:\\G" },
+        // Written for the old path, which the first step moved away.
+        { sourcePath: "C:\\F\\x", destinationPath: "C:\\F\\z" },
+        { sourcePath: "C:\\G\\x\\a.txt", destinationPath: "C:\\G\\x\\b.txt" },
+      ]);
+
+      expect(remap("C:\\F\\x\\a.txt")).toBe("C:\\G\\x\\b.txt");
+    });
+
+    it("moves thousands of paths through thousands of steps without walking every step for each", () => {
+      // A bulk rename of IMG_1..IMG_20000 to IMG_2..IMG_20001 runs from the free end, and every
+      // pane of the tab then moves its 20000 selected paths along the steps.
+      const count = 20000;
+      const pathOf = (number) => `C:\\Photos\\Trip\\IMG_${number}.jpg`;
+      const steps = Array.from({ length: count }, (_, index) => ({
+        sourcePath: pathOf(count - index),
+        destinationPath: pathOf(count - index + 1),
+      }));
+      const paths = Array.from({ length: count }, (_, index) => pathOf(index + 1));
+      const remap = createPathRemapper(steps);
+
+      const start = performance.now();
+      const remappedPaths = paths.map(remap);
+      const elapsed = performance.now() - start;
+
+      expect(remappedPaths).toEqual(paths.map((_, index) => pathOf(index + 2)));
+      // Walking every step took about 30 s here; the lookup takes about 50 ms.
+      expect(elapsed).toBeLessThan(2500);
+    });
+  });
+
+  describe("createPartialPathRemapper", () => {
+    it("applies only the steps from the given index on, to a path written after the earlier ones", () => {
+      const remapFrom = createPartialPathRemapper([
+        { sourcePath: "C:\\X\\v2", destinationPath: "C:\\X\\v1" },
+        { sourcePath: "C:\\X\\v3", destinationPath: "C:\\X\\v2" },
+      ]);
+
+      expect(remapFrom("C:\\X\\v2\\f.txt", 0)).toBe("C:\\X\\v1\\f.txt");
+      expect(remapFrom("C:\\X\\v3\\f.txt", 1)).toBe("C:\\X\\v2\\f.txt");
+      // Written once both had run: this v2 is the one v3 became.
+      expect(remapFrom("C:\\X\\v2\\f.txt", 2)).toBe("C:\\X\\v2\\f.txt");
     });
   });
 });

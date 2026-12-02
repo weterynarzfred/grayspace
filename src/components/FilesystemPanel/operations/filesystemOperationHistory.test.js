@@ -3,6 +3,7 @@ import {
   getPaneHistory,
   getPaneHistoryKey,
   pushMoveHistoryEntry,
+  pushRenameGroupsHistoryEntry,
   pushRenameHistoryEntry,
   replaceHistoryEntry,
 } from "./filesystemOperationHistory";
@@ -10,9 +11,21 @@ import {
 const LEFT_PANE = getPaneHistoryKey("tab-1", "tab-1-left");
 const RIGHT_PANE = getPaneHistoryKey("tab-1", "tab-1-right");
 
+// An inline rename's entry: one group of one step.
 function renameEntry(sourcePath, destinationPath) {
-  return { kind: "rename", items: [{ sourcePath, destinationPath }] };
+  return { kind: "rename", groups: [[{ sourcePath, destinationPath }]] };
 }
+
+// The groups of a bulk rename of 1.jpg -> 2.jpg -> 3.jpg (a chain) and a swap of a.jpg and b.jpg.
+const BULK_RENAME_GROUPS = [
+  [{ sourcePath: "C:\\Photos\\2.jpg", destinationPath: "C:\\Photos\\3.jpg" }],
+  [{ sourcePath: "C:\\Photos\\1.jpg", destinationPath: "C:\\Photos\\2.jpg" }],
+  [
+    { sourcePath: "C:\\Photos\\a.jpg", destinationPath: "C:\\Photos\\~grayspace-rename-1" },
+    { sourcePath: "C:\\Photos\\b.jpg", destinationPath: "C:\\Photos\\a.jpg" },
+    { sourcePath: "C:\\Photos\\~grayspace-rename-1", destinationPath: "C:\\Photos\\b.jpg" },
+  ],
+];
 
 describe("filesystemOperationHistory", () => {
   afterEach(() => {
@@ -71,6 +84,39 @@ describe("filesystemOperationHistory", () => {
     pushRenameHistoryEntry(LEFT_PANE, "C:\\Users\\A.txt", "C:\\Users\\A.txt");
 
     expect(getPaneHistory(LEFT_PANE).undo).toEqual([renameEntry("C:\\Users\\a.txt", "C:\\Users\\A.txt")]);
+  });
+
+  it("records the groups a bulk rename did as one entry, its temporary names included, and nothing when none was done", () => {
+    getPaneHistory(LEFT_PANE).redo.push(renameEntry("C:\\Users\\x.txt", "C:\\Users\\y.txt"));
+
+    pushRenameGroupsHistoryEntry(LEFT_PANE, BULK_RENAME_GROUPS, getPaneHistory(LEFT_PANE).undo);
+    pushRenameGroupsHistoryEntry(LEFT_PANE, [], getPaneHistory(LEFT_PANE).undo);
+
+    expect(getPaneHistory(LEFT_PANE)).toEqual({
+      undo: [{ kind: "rename", groups: BULK_RENAME_GROUPS }],
+      redo: [],
+    });
+  });
+
+  it("puts a bulk rename's entry where it started, below an inline rename made while it ran, and keeps redo when it did nothing", () => {
+    pushRenameHistoryEntry(LEFT_PANE, "C:\\Users\\a.txt", "C:\\Users\\b.txt");
+    const undoAtStart = getPaneHistory(LEFT_PANE).undo;
+    // F2 while the bulk rename runs.
+    pushRenameHistoryEntry(LEFT_PANE, "C:\\Users\\c.txt", "C:\\Users\\d.txt");
+    getPaneHistory(LEFT_PANE).redo.push(renameEntry("C:\\Users\\x.txt", "C:\\Users\\y.txt"));
+
+    pushRenameGroupsHistoryEntry(LEFT_PANE, [], undoAtStart);
+    expect(getPaneHistory(LEFT_PANE).redo).toHaveLength(1);
+    pushRenameGroupsHistoryEntry(LEFT_PANE, BULK_RENAME_GROUPS, undoAtStart);
+
+    expect(getPaneHistory(LEFT_PANE)).toEqual({
+      undo: [
+        renameEntry("C:\\Users\\a.txt", "C:\\Users\\b.txt"),
+        { kind: "rename", groups: BULK_RENAME_GROUPS },
+        renameEntry("C:\\Users\\c.txt", "C:\\Users\\d.txt"),
+      ],
+      redo: [],
+    });
   });
 
   it("replaces an entry by identity, leaving what landed on top of it in place", () => {

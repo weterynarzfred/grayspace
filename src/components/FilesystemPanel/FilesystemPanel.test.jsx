@@ -13,10 +13,11 @@ import {
 } from "./operations/filesystemOperationQueue";
 import PanelsDndLayer from "../PanelsDndLayer";
 import { APP_COMMAND_EVENT } from "../../commands/commandEvents";
-import { COMMAND_IDS, isCommandShortcutMatch } from "../../commands/commandRegistry";
+import { COMMAND_IDS, getCommandsForTrigger, isCommandShortcutMatch } from "../../commands/commandRegistry";
 import executeCommand from "../../commands/executeCommand";
 import { flushPromises, runInAct, runInAsyncAct } from "../../test/utils/actCallbacks";
 import { advanceTimersBy } from "../../test/utils/timers";
+import { getNameError } from "../../utils/windowsNames";
 
 const { openConfirmMock, openChoiceMock, pushNotificationMock } = vi.hoisted(() => ({
   openConfirmMock: vi.fn(),
@@ -122,7 +123,11 @@ function renderFilesystemPanels(primaryProps = {}, secondaryProps = {}) {
 }
 
 describe("FilesystemPanel", () => {
+  // Paths that rename_groups can't rename, as if another program held them open.
+  const lockedPaths = new Set();
+
   beforeEach(() => {
+    lockedPaths.clear();
     clearFilesystemClipboardState();
     externalDropCallback = undefined;
     filesystemWatchCallback = undefined;
@@ -156,6 +161,77 @@ describe("FilesystemPanel", () => {
       "C:\\Temp": [],
     };
 
+    const replaceDirectoryState = (nextDirectoryState) => {
+      Object.keys(directoryState).forEach((key) => {
+        delete directoryState[key];
+      });
+      Object.assign(directoryState, nextDirectoryState);
+    };
+
+    // As on Windows: names that differ only in case clash, except with the item itself.
+    const isNameTaken = (sourcePath, name) => (directoryState[path.win32.dirname(sourcePath)] ?? []).some((entry) => (
+      entry.path !== sourcePath && entry.name.toLowerCase() === name.toLowerCase()
+    ));
+
+    // Renames the item at `sourcePath`, and the paths of what it holds, in every listing.
+    const renameInDirectoryState = (sourcePath, newName) => {
+      const parentPath = path.win32.dirname(sourcePath);
+      const sourceEntry = directoryState[parentPath].find((entry) => entry.path === sourcePath);
+      const renamedPath = path.win32.join(parentPath, newName);
+      const remapPath = (candidatePath) => {
+        if (candidatePath === sourcePath) return renamedPath;
+        if (sourceEntry.is_dir && candidatePath.startsWith(`${sourcePath}\\`))
+          return `${renamedPath}${candidatePath.slice(sourcePath.length)}`;
+        return candidatePath;
+      };
+      const nextDirectoryState = {};
+      Object.entries(directoryState).forEach(([directoryPath, directoryEntries]) => {
+        const remappedDirectoryPath = remapPath(directoryPath);
+        nextDirectoryState[remappedDirectoryPath] = directoryEntries.map((entry) => {
+          const remappedEntryPath = remapPath(entry.path);
+          if (remappedEntryPath === entry.path) return entry;
+          return {
+            ...entry,
+            name: entry.path === sourcePath ? newName : entry.name,
+            path: remappedEntryPath,
+          };
+        });
+      });
+      replaceDirectoryState(nextDirectoryState);
+      return renamedPath;
+    };
+
+    // Why rename_groups would fail a step, in its words, or "". A replay (undo, redo) gives back
+    // names the item had, so it skips the name check.
+    const getRenameStepError = (sourcePath, newName, replay) => {
+      const name = path.win32.basename(sourcePath);
+      const nameError = replay ? "" : getNameError(newName);
+      if (nameError) return `'${name}': ${nameError}`;
+      if (!directoryState[path.win32.dirname(sourcePath)]?.some((entry) => entry.path === sourcePath)) {
+        return `'${name}' no longer exists.`;
+      }
+      if (lockedPaths.has(sourcePath)) {
+        return `'${name}': The process cannot access the file because it is being used by another process. (os error 32)`;
+      }
+      if (isNameTaken(sourcePath, newName)) return `An item named '${newName}' already exists in this folder.`;
+      return "";
+    };
+
+    // A group of rename_groups is all or nothing: the step that fails puts back the steps before it.
+    // Resolves with that step's error, or "".
+    const renameGroupInDirectoryState = (steps, replay) => {
+      const stateBefore = { ...directoryState };
+      for (const step of steps) {
+        const error = getRenameStepError(step.path, step.newName, replay);
+        if (error) {
+          replaceDirectoryState(stateBefore);
+          return error;
+        }
+        renameInDirectoryState(step.path, step.newName);
+      }
+      return "";
+    };
+
     invoke.mockReset();
     invoke.mockImplementation(async (command, payload) => {
       if (command === "list_drives")
@@ -184,6 +260,10 @@ describe("FilesystemPanel", () => {
           throw new Error(`Unhandled list_directory path: ${payload?.path}`);
         return entries.map((entry) => ({ ...entry }));
       }
+
+      // Every name in each folder, hidden ones too; none for a folder that can't be read.
+      if (command === "list_folder_names")
+        return payload.paths.map((folderPath) => (directoryState[folderPath] ?? []).map((entry) => entry.name));
 
       if (command === "filesystem_resolve_workspace_folders") {
         const paths = payload?.paths ?? [];
@@ -253,11 +333,7 @@ describe("FilesystemPanel", () => {
         const extension = extensionIndex > 0 ? requestedName.slice(extensionIndex) : "";
         let suffixCounter = 1;
 
-        // As on Windows: names that differ only in case clash, except with the item itself.
-        const hasNameConflict = (candidateName) => sourceEntries.some((entry) => (
-          entry.path !== sourcePath && entry.name.toLowerCase() === candidateName.toLowerCase()
-        ));
-        while (hasNameConflict(resolvedName)) {
+        while (isNameTaken(sourcePath, resolvedName)) {
           if (!allowAdjustment) {
             throw new Error(`An item named '${requestedName}' already exists in this folder.`);
           }
@@ -265,37 +341,24 @@ describe("FilesystemPanel", () => {
           suffixCounter += 1;
         }
 
-        const renamedPath = path.win32.join(parentPath, resolvedName);
-        const remapPath = (candidatePath) => {
-          if (candidatePath === sourcePath) return renamedPath;
-          if (sourceEntry.is_dir && candidatePath.startsWith(`${sourcePath}\\`))
-            return `${renamedPath}${candidatePath.slice(sourcePath.length)}`;
-          return candidatePath;
-        };
-        const nextDirectoryState = {};
-        Object.entries(directoryState).forEach(([directoryPath, directoryEntries]) => {
-          const remappedDirectoryPath = remapPath(directoryPath);
-          nextDirectoryState[remappedDirectoryPath] = directoryEntries.map((entry) => {
-            const remappedEntryPath = remapPath(entry.path);
-            if (remappedEntryPath === entry.path) return entry;
-            return {
-              ...entry,
-              name: entry.path === sourcePath ? resolvedName : entry.name,
-              path: remappedEntryPath,
-            };
-          });
-        });
-        Object.keys(directoryState).forEach((key) => {
-          delete directoryState[key];
-        });
-        Object.assign(directoryState, nextDirectoryState);
-
         return {
-          path: renamedPath,
+          path: renameInDirectoryState(sourcePath, resolvedName),
           name: resolvedName,
           requestedName,
           adjusted: resolvedName !== requestedName,
         };
+      }
+
+      // Never replaces an item; a replay stops at the first group that fails.
+      if (command === "rename_groups") {
+        let hasFailed = false;
+        return payload.groups.map((steps) => {
+          if (payload.replay && hasFailed) return { status: "skipped" };
+          const error = renameGroupInDirectoryState(steps, payload.replay);
+          hasFailed ||= Boolean(error);
+          // As rename_groups marks it, a group whose item is gone can't run again.
+          return error ? { status: "failed", error, canRetry: !error.endsWith(" no longer exists.") } : { status: "done" };
+        });
       }
 
       if (command === "create_text_file" || command === "create_folder") {
@@ -4067,20 +4130,20 @@ describe("FilesystemPanel", () => {
 
     const restoredButton = await screen.findByRole("button", { name: /notes\.txt/i });
     expect(restoredButton).toBeInTheDocument();
-    expect(invoke).toHaveBeenCalledWith("rename_path", {
-      path: "C:\\renamed.txt",
-      newName: "notes.txt",
-      allowAdjustment: false,
+    expect(invoke).toHaveBeenCalledWith("rename_groups", {
+      groups: [[{ path: "C:\\renamed.txt", newName: "notes.txt" }]],
+      jobId: null,
+      replay: true,
     });
 
     fireEvent.click(restoredButton);
     restoredButton.focus();
     fireEvent.keyDown(restoredButton, { key: "y", ctrlKey: true });
     expect(await screen.findByRole("button", { name: /renamed\.txt/i })).toBeInTheDocument();
-    expect(invoke).toHaveBeenCalledWith("rename_path", {
-      path: "C:\\notes.txt",
-      newName: "renamed.txt",
-      allowAdjustment: false,
+    expect(invoke).toHaveBeenCalledWith("rename_groups", {
+      groups: [[{ path: "C:\\notes.txt", newName: "renamed.txt" }]],
+      jobId: null,
+      replay: true,
     });
   });
 
@@ -4913,11 +4976,11 @@ describe("FilesystemPanel", () => {
     });
   }
 
-  // The renames undo and redo ran (they may not adjust the name) from the call at `fromCallIndex`.
+  // The rename steps undo and redo replayed from the call at `fromCallIndex`.
   function getUndoAndRedoRenames(fromCallIndex) {
     return invoke.mock.calls.slice(fromCallIndex)
-      .filter(([command, payload]) => command === "rename_path" && payload.allowAdjustment === false)
-      .map(([, payload]) => `${payload.path} -> ${payload.newName}`);
+      .filter(([command, payload]) => command === "rename_groups" && payload.replay)
+      .flatMap(([, payload]) => payload.groups.flat().map((step) => `${step.path} -> ${step.newName}`));
   }
 
   it("renames, undoes and redoes in the pane under the pointer, also while another pane's list has focus", async () => {
@@ -5080,9 +5143,7 @@ describe("FilesystemPanel", () => {
     await flushPromises();
     expect(screen.getByRole("textbox")).toBe(pathInput);
 
-    const undoAndRedoCalls = invoke.mock.calls.slice(callsBefore)
-      .filter(([command, payload]) => command === "rename_path" && payload.allowAdjustment === false);
-    expect(undoAndRedoCalls).toEqual([]);
+    expect(getUndoAndRedoRenames(callsBefore)).toEqual([]);
   });
 
   it("starts one rename for a held F2", async () => {
@@ -5332,6 +5393,76 @@ describe("FilesystemPanel", () => {
     expect(screen.getByRole("button", { name: /Plan\.md/i })).toHaveAttribute("data-context-id", "C:\\Users\\Projects\\Plan.md");
     expect(screen.queryAllByText(/loading/i)).toHaveLength(0);
   });
+
+  // C:\ in a pane under the pointer, so keys reach it wherever the focus is, as in the app.
+  function renderPaneUnderPointer(paneId, filesystemState = {}) {
+    render(
+      <PanelsDndLayer>
+        <div data-pane-active="true">
+          <FilesystemPanel
+            tabId={`tab-${paneId}`}
+            paneId={paneId}
+            filesystemState={{ currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0, ...filesystemState }}
+          />
+        </div>
+      </PanelsDndLayer>,
+    );
+  }
+
+  // As App's shortcut listener does, `when` included: what it offers for a key depends on the
+  // selection it saved for the pane, which can lag behind the pane's own.
+  function listenToShortcutsAsApp(activePaneId, savedSelectedPaths) {
+    const context = {
+      source: "shortcut",
+      activePaneId,
+      activePanelType: "Filesystem",
+      isFilesystemBrowsing: true,
+      selectedPaths: savedSelectedPaths,
+    };
+    return (event) => {
+      if (event.defaultPrevented || event.repeat) return;
+      const command = getCommandsForTrigger("shortcut", context)
+        .find((candidate) => isCommandShortcutMatch(candidate.id, event));
+      if (!command) return;
+      event.preventDefault();
+      executeCommand(command.id, { context });
+    };
+  }
+
+  function getBulkRenameDialog() {
+    return screen.getByRole("dialog", { name: /^Rename \d+ items/ });
+  }
+
+  // The cells of each preview row: old name, new name, the folder when the rows come from several
+  // folders, and the status.
+  function getPreviewRows() {
+    const preview = within(getBulkRenameDialog()).getByRole("listbox", { name: "Preview" });
+    return within(preview).getAllByRole("option")
+      .map((row) => Array.from(row.querySelectorAll("span"), (cell) => cell.textContent));
+  }
+
+  function getPreviewNames() {
+    return getPreviewRows().map(([oldName]) => oldName);
+  }
+
+  // Types `template` into New name once the names on disk are in, and renames with Enter.
+  async function renameInDialog(template) {
+    const dialog = within(getBulkRenameDialog());
+    await waitFor(() => {
+      expect(dialog.getByRole("status")).not.toHaveTextContent("Checking names");
+    });
+    const newNameInput = dialog.getByRole("textbox", { name: "New name" });
+    fireEvent.change(newNameInput, { target: { value: template } });
+    fireEvent.keyDown(newNameInput, { key: "Enter" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  }
+
+  // What the backend got for each bulk rename (not undo or redo) from the call at `fromCallIndex`.
+  function getBulkRenameCalls(fromCallIndex = 0) {
+    return invoke.mock.calls.slice(fromCallIndex)
+      .filter(([command, payload]) => command === "rename_groups" && !payload.replay)
+      .map(([, payload]) => payload);
+  }
 
   describe("operation queue", () => {
     // Holds back every call of `command` until the returned gate opens.
@@ -5744,6 +5875,443 @@ describe("FilesystemPanel", () => {
         expect(screen.queryByRole("button", { name: /notes\.txt/i })).not.toBeInTheDocument();
       });
       expect(getOperationLine()).not.toBeInTheDocument();
+    });
+
+    it("queues a bulk rename behind a running copy, and takes it back on Ctrl+Z before it runs", async () => {
+      const copyGate = gateCommand("import_paths");
+      renderQueuePanel("tab-bulk-queue", "pane-bulk-queue");
+      fireEvent.click(await screen.findByRole("button", { name: /notes\.txt/i }));
+      dispatchFilesystemCommand("filesystem.copy", "pane-bulk-queue");
+      fireEvent.click(screen.getByRole("button", { name: /^Temp/ }));
+      dispatchFilesystemCommand("filesystem.paste", "pane-bulk-queue");
+      await waitFor(() => {
+        expect(getOperationLine()).toHaveTextContent("Copying...Cancel");
+      });
+      fireEvent.click(screen.getByRole("button", { name: /notes\.txt/i }));
+      fireEvent.click(screen.getByRole("button", { name: /draft\.md/i }), { ctrlKey: true });
+      dispatchFilesystemCommand(COMMAND_IDS.FILESYSTEM_BULK_RENAME, "pane-bulk-queue");
+      expect(within(await screen.findByRole("dialog")).getByText("Starts after the tab's running operation"))
+        .toBeInTheDocument();
+
+      await renameInDialog("x [C]");
+
+      await waitFor(() => {
+        expect(getOperationLine()).toHaveTextContent("Copying...Cancel · 1 queuedCancel queued");
+      });
+      expect(within(getOperationLine()).getByText(/1 queued/)).toHaveAttribute("title", "Renaming 2 items");
+      const notesButton = screen.getByRole("button", { name: /notes\.txt/i });
+      notesButton.focus();
+      fireEvent.keyDown(notesButton, { key: "z", ctrlKey: true });
+      expect(getOperationLine()).not.toHaveTextContent("queued");
+
+      await act(async () => {
+        copyGate.resolve();
+      });
+      await waitFor(() => {
+        expect(getOperationLine()).not.toBeInTheDocument();
+      });
+      expect(invoke).not.toHaveBeenCalledWith("rename_groups", expect.anything());
+      expect(screen.getByRole("button", { name: /notes\.txt/i })).toBeInTheDocument();
+    });
+  });
+
+  describe("bulk rename", () => {
+    it.each([
+      ["before", "lags at one item", ["C:\\Users\\todo.txt"]],
+      ["before", "is up to date", ["C:\\Users\\Projects", "C:\\Users\\todo.txt"]],
+      ["after", "lags at one item", ["C:\\Users\\todo.txt"]],
+      ["after", "is up to date", ["C:\\Users\\Projects", "C:\\Users\\todo.txt"]],
+    ])("opens one dialog on F2 for two items selected in the pane under the pointer, with the app's shortcut listener %s the panes' own and its saved selection that %s", async (appListenerTurn, _, savedSelectedPaths) => {
+      // The window runs its listeners in the order they were added. The panes add theirs again
+      // whenever what they act on changes, so to run after them the app's is added again before
+      // the key.
+      const appListener = listenToShortcutsAsApp("pane-b", savedSelectedPaths);
+      const renameCommandPaneIds = [];
+      const recordRenameCommand = ({ detail: { commandId, context } }) => {
+        if (commandId !== COMMAND_IDS.FILESYSTEM_RENAME_SELECTED && commandId !== COMMAND_IDS.FILESYSTEM_BULK_RENAME) return;
+        renameCommandPaneIds.push(context.targetPaneId || context.activePaneId);
+      };
+      if (appListenerTurn === "before") window.addEventListener("keydown", appListener);
+      window.addEventListener(APP_COMMAND_EVENT, recordRenameCommand);
+      try {
+        const { paneA, paneB } = renderPanesWithPointerOverB("tab-bulk-routing");
+        // Picked in the reverse of the order shown.
+        fireEvent.click(await paneB.findByRole("button", { name: /todo\.txt/i }));
+        fireEvent.click(paneB.getByRole("button", { name: /Projects/i }), { ctrlKey: true });
+        // A's list has focus, on a file selected there, which F2 would rename.
+        const notesInA = await paneA.findByRole("button", { name: /notes\.txt/i });
+        fireEvent.click(notesInA);
+        notesInA.focus();
+        if (appListenerTurn === "after") {
+          window.removeEventListener("keydown", appListener);
+          window.addEventListener("keydown", appListener);
+        }
+
+        fireEvent.keyDown(notesInA, { key: "F2" });
+
+        expect(await screen.findByRole("dialog", { name: 'Rename 2 items in "Users"' })).toBeInTheDocument();
+        expect(screen.getAllByRole("dialog")).toHaveLength(1);
+        expect(getPreviewNames()).toEqual(["Projects", "todo.txt"]);
+        expect(renameCommandPaneIds).toEqual(["pane-b"]);
+        expect(paneA.queryByRole("textbox")).not.toBeInTheDocument();
+        expect(paneB.queryByRole("textbox")).not.toBeInTheDocument();
+        await waitFor(() => {
+          expect(within(getBulkRenameDialog()).getByRole("status")).not.toHaveTextContent("Checking names");
+        });
+        expect(invoke.mock.calls.filter(([command]) => command === "list_folder_names"))
+          .toEqual([["list_folder_names", { paths: ["C:\\Users"] }]]);
+
+        fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Escape" });
+        expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+        expect(notesInA).toHaveFocus();
+      } finally {
+        window.removeEventListener("keydown", appListener);
+        window.removeEventListener(APP_COMMAND_EVENT, recordRenameCommand);
+      }
+    });
+
+    it("gives one shown selected item the inline box, also while the saved selection holds one in a closed folder, and opens nothing on a held F2", async () => {
+      // App saved both items, of which the pane shows one once Users is closed.
+      const appListener = listenToShortcutsAsApp("pane-bulk-shown", ["C:\\Users\\todo.txt", "C:\\draft.md"]);
+      window.addEventListener("keydown", appListener);
+      try {
+        renderPaneUnderPointer("pane-bulk-shown", { expandedPaths: ["C:\\Users"] });
+        fireEvent.click(await screen.findByRole("button", { name: /todo\.txt/i }));
+        fireEvent.click(screen.getByRole("button", { name: /draft\.md/i }), { ctrlKey: true });
+        fireEvent.click(screen.getByRole("button", { name: /^Users/ }).querySelector("[data-entry-expander]"));
+        await waitFor(() => {
+          expect(screen.queryByRole("button", { name: /todo\.txt/i })).not.toBeInTheDocument();
+        });
+
+        fireEvent.keyDown(document.body, { key: "F2" });
+
+        expect(await screen.findByRole("textbox")).toHaveValue("draft.md");
+        expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+        fireEvent.keyDown(screen.getByRole("textbox"), { key: "Escape" });
+
+        // Two shown now, but F2 is held down from before.
+        fireEvent.click(screen.getByRole("button", { name: /notes\.txt/i }), { ctrlKey: true });
+        fireEvent.keyDown(document.body, { key: "F2", repeat: true });
+        await flushPromises();
+        expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+        expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+      } finally {
+        window.removeEventListener("keydown", appListener);
+      }
+    });
+
+    it("opens the dialog from the palette, the context menu and Rename in the Windows menu", async () => {
+      const baseInvoke = invoke.getMockImplementation();
+      invoke.mockImplementation(async (command, payload) => (
+        command === "filesystem_show_shell_menu" ? "rename" : baseInvoke(command, payload)
+      ));
+      renderFilesystemPanel({
+        tabId: "tab-bulk-entry",
+        paneId: "pane-bulk-entry",
+        filesystemState: { currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0 },
+      });
+      fireEvent.click(await screen.findByRole("button", { name: /draft\.md/i }));
+      fireEvent.click(screen.getByRole("button", { name: /notes\.txt/i }), { ctrlKey: true });
+      // As App sends them: its saved selection (out of display order, as a re-sort can leave it)
+      // and, from a menu, the item right-clicked.
+      const selectedPaths = ["C:\\draft.md", "C:\\notes.txt"];
+      const menuContext = {
+        source: "context-menu",
+        activePaneId: "pane-bulk-entry",
+        targetPaneId: "pane-bulk-entry",
+        targetType: "file",
+        targetScope: "tree-entry",
+        targetPath: "C:\\notes.txt",
+        selectedPaths,
+        pointerX: 40,
+        pointerY: 60,
+      };
+
+      for (const [commandId, context] of [
+        [COMMAND_IDS.FILESYSTEM_BULK_RENAME, { source: "palette", activePaneId: "pane-bulk-entry", selectedPaths }],
+        [COMMAND_IDS.FILESYSTEM_BULK_RENAME, menuContext],
+        [COMMAND_IDS.FILESYSTEM_SHOW_SHELL_MENU, menuContext],
+      ]) {
+        act(() => {
+          executeCommand(commandId, { context });
+        });
+        const dialog = await screen.findByRole("dialog", { name: 'Rename 2 items in "C:"' });
+        expect(getPreviewNames()).toEqual(["notes.txt", "draft.md"]);
+        fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+        expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      }
+      expect(invoke).toHaveBeenCalledWith("filesystem_show_shell_menu", expect.objectContaining({
+        target: { kind: "items", paths: selectedPaths },
+      }));
+    });
+
+    it("lists the rows in the order the pane shows them, which a re-sort changes, not in the order they were picked", async () => {
+      // The backend sorts: descending, it lists the folder the other way round.
+      const baseInvoke = invoke.getMockImplementation();
+      invoke.mockImplementation(async (command, payload) => {
+        const result = await baseInvoke(command, payload);
+        return command === "list_directory_page" && payload.sortDescending
+          ? { ...result, entries: result.entries.toReversed() }
+          : result;
+      });
+      renderPaneUnderPointer("pane-bulk-order");
+      fireEvent.click(await screen.findByRole("button", { name: /draft\.md/i }));
+      fireEvent.click(screen.getByRole("button", { name: /notes\.txt/i }), { ctrlKey: true });
+
+      fireEvent.keyDown(document.body, { key: "F2" });
+      await screen.findByRole("dialog");
+      expect(getPreviewNames()).toEqual(["notes.txt", "draft.md"]);
+      fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Escape" });
+
+      dispatchFilesystemCommand(COMMAND_IDS.FILESYSTEM_SORT_REVERSE, "pane-bulk-order");
+      await waitFor(() => {
+        expect(getShownSelection()).toEqual(["C:\\draft.md", "C:\\notes.txt"]);
+      });
+      fireEvent.keyDown(document.body, { key: "F2" });
+      await screen.findByRole("dialog");
+      expect(getPreviewNames()).toEqual(["draft.md", "notes.txt"]);
+      fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Escape" });
+    });
+
+    it("lists an item a search shows twice once, at its first row, with the folder of each row when they come from several", async () => {
+      renderPaneUnderPointer("pane-bulk-search");
+      await screen.findByRole("button", { name: /notes\.txt/i });
+      await showSearchResults("pane-bulk-search", "t", [
+        { name: "Users", path: "C:\\Users", is_dir: true },
+        { name: "todo.txt", path: "C:\\Users\\todo.txt", is_dir: false },
+        { name: "notes.txt", path: "C:\\notes.txt", is_dir: false },
+      ]);
+      const getRows = (path) => Array.from(document.querySelectorAll("[data-context-id]"))
+        .filter((element) => element.dataset.contextId === path);
+      await waitFor(() => {
+        expect(getRows("C:\\Users")).toHaveLength(1);
+      });
+      // Opened, the result Users shows todo.txt a second time, above its own result row.
+      fireEvent.click(getRows("C:\\Users")[0].querySelector("[data-entry-expander]"));
+      await waitFor(() => {
+        expect(getRows("C:\\Users\\todo.txt")).toHaveLength(2);
+      });
+      fireEvent.click(getRows("C:\\notes.txt")[0]);
+      fireEvent.click(getRows("C:\\Users\\todo.txt")[1], { ctrlKey: true });
+      fireEvent.click(getRows("C:\\Users")[0], { ctrlKey: true });
+
+      fireEvent.keyDown(document.body, { key: "F2" });
+
+      await screen.findByRole("dialog", { name: "Rename 3 items from 2 folders" });
+      expect(getPreviewRows().map(([oldName, , folder]) => [oldName, folder])).toEqual([
+        ["Users", ""],
+        ["todo.txt", "Users"],
+        ["notes.txt", ""],
+      ]);
+      fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Escape" });
+    });
+
+    it("renames with one rename_groups call, keeps the items selected and an opened renamed folder open under their new names, and undoes and redoes the batch in one step each", async () => {
+      renderPaneUnderPointer("pane-bulk-flow", { expandedPaths: ["C:\\Users"] });
+      fireEvent.click(await screen.findByRole("button", { name: /notes\.txt/i }));
+      fireEvent.click(screen.getByRole("button", { name: /^Users/ }), { ctrlKey: true });
+      await screen.findByRole("button", { name: /todo\.txt/i });
+      fireEvent.keyDown(document.body, { key: "F2" });
+      await screen.findByRole("dialog", { name: 'Rename 2 items in "C:"' });
+      expect(getPreviewNames()).toEqual(["Users", "notes.txt"]);
+      const callsBefore = invoke.mock.calls.length;
+
+      await renameInDialog("x [C]");
+
+      await waitFor(() => {
+        expect(getShownSelection()).toEqual(["C:\\x 1", "C:\\x 2.txt"]);
+      });
+      expect(getBulkRenameCalls(callsBefore)).toEqual([{
+        groups: [[{ path: "C:\\Users", newName: "x 1" }], [{ path: "C:\\notes.txt", newName: "x 2.txt" }]],
+        jobId: expect.stringMatching(/^filesystem-transfer-/),
+        replay: false,
+      }]);
+      expect(screen.getByRole("button", { name: /Projects/i })).toHaveAttribute("data-context-id", "C:\\x 1\\Projects");
+      expect(screen.getByRole("button", { name: /todo\.txt/i })).toHaveAttribute("data-context-id", "C:\\x 1\\todo.txt");
+      // A key pressed while the tab's operation still runs is ignored.
+      await waitFor(() => {
+        expect(hasFilesystemOperations("tab-pane-bulk-flow")).toBe(false);
+      });
+
+      fireEvent.keyDown(document.body, { key: "z", ctrlKey: true });
+      await waitFor(() => {
+        expect(getShownSelection()).toEqual(["C:\\Users", "C:\\notes.txt"]);
+      });
+      expect(screen.getByRole("button", { name: /todo\.txt/i })).toHaveAttribute("data-context-id", "C:\\Users\\todo.txt");
+      await waitFor(() => {
+        expect(hasFilesystemOperations("tab-pane-bulk-flow")).toBe(false);
+      });
+      fireEvent.keyDown(document.body, { key: "y", ctrlKey: true });
+      await waitFor(() => {
+        expect(getShownSelection()).toEqual(["C:\\x 1", "C:\\x 2.txt"]);
+      });
+
+      expect(screen.getByRole("button", { name: /todo\.txt/i })).toHaveAttribute("data-context-id", "C:\\x 1\\todo.txt");
+      expect(getUndoAndRedoRenames(callsBefore)).toEqual([
+        "C:\\x 2.txt -> notes.txt",
+        "C:\\x 1 -> Users",
+        "C:\\Users -> x 1",
+        "C:\\notes.txt -> x 2.txt",
+      ]);
+      expect(getBulkRenameCalls(callsBefore)).toHaveLength(1);
+    });
+
+    it("renames what grid view shows, leaving out an item selected in a folder it doesn't show", async () => {
+      renderPaneUnderPointer("pane-bulk-grid", { expandedPaths: ["C:\\Users"] });
+      fireEvent.click(await screen.findByRole("button", { name: /todo\.txt/i }));
+      fireEvent.click(screen.getByRole("button", { name: /notes\.txt/i }), { ctrlKey: true });
+      fireEvent.click(screen.getByRole("button", { name: /draft\.md/i }), { ctrlKey: true });
+      dispatchFilesystemCommand(COMMAND_IDS.FILESYSTEM_VIEW_GRID, "pane-bulk-grid");
+      await waitFor(() => {
+        expect(screen.queryByRole("button", { name: /todo\.txt/i })).not.toBeInTheDocument();
+      });
+
+      fireEvent.keyDown(document.body, { key: "F2" });
+      await screen.findByRole("dialog", { name: 'Rename 2 items in "C:"' });
+      expect(getPreviewNames()).toEqual(["notes.txt", "draft.md"]);
+      await renameInDialog("x [C]");
+
+      expect(await screen.findByRole("button", { name: "x 2.md" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "x 1.txt" })).toBeInTheDocument();
+      await waitFor(() => {
+        expect(getShownSelection()).toEqual(["C:\\x 1.txt", "C:\\x 2.md"]);
+      });
+    });
+
+    it("keeps Enter, Delete, F2, Ctrl+Z and the arrows pressed in the dialog from the pane and the app", async () => {
+      const appListener = listenToShortcutsAsApp("pane-bulk-keys", ["C:\\renamed.txt", "C:\\draft.md"]);
+      const commandIds = [];
+      const recordCommand = ({ detail: { commandId } }) => commandIds.push(commandId);
+      window.addEventListener("keydown", appListener);
+      window.addEventListener(APP_COMMAND_EVENT, recordCommand);
+      try {
+        renderPaneUnderPointer("pane-bulk-keys");
+        // A rename first, so the pane has something Ctrl+Z would undo.
+        await renameWithF2(/notes\.txt/i, "renamed.txt");
+        fireEvent.click(await screen.findByRole("button", { name: /renamed\.txt/i }));
+        fireEvent.click(screen.getByRole("button", { name: /draft\.md/i }), { ctrlKey: true });
+        act(() => document.activeElement.blur());
+        fireEvent.keyDown(document.body, { key: "F2" });
+        const dialog = within(await screen.findByRole("dialog"));
+        const callsBefore = invoke.mock.calls.length;
+        commandIds.length = 0;
+
+        const keys = [
+          { key: "Enter" },
+          { key: "Delete" },
+          { key: "F2" },
+          { key: "z", ctrlKey: true },
+          { key: "ArrowDown" },
+          { key: "ArrowUp" },
+          { key: "ArrowLeft" },
+          { key: "ArrowRight" },
+        ];
+        keys.forEach((keyOptions) => fireEvent.keyDown(dialog.getByRole("button", { name: "Cancel" }), keyOptions));
+        // Enter there would rename, or with nothing to rename close the dialog.
+        keys.slice(1).forEach((keyOptions) => fireEvent.keyDown(dialog.getByRole("listbox", { name: "Preview" }), keyOptions));
+        await flushPromises();
+
+        expect(screen.getAllByRole("dialog")).toHaveLength(1);
+        expect(getShownSelection()).toEqual(["C:\\renamed.txt", "C:\\draft.md"]);
+        expect(commandIds).toEqual([]);
+        expect(openConfirmMock).not.toHaveBeenCalled();
+        expect(invoke.mock.calls.slice(callsBefore).map(([command]) => command)).not.toContain("open_path");
+        expect(getUndoAndRedoRenames(callsBefore)).toEqual([]);
+        fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+      } finally {
+        window.removeEventListener("keydown", appListener);
+        window.removeEventListener(APP_COMMAND_EVENT, recordCommand);
+      }
+    });
+
+    it("keeps the pane's selection on clicks and right-clicks in the dialog, and its thumbnail size on Ctrl+wheel over it", async () => {
+      renderPaneUnderPointer("pane-bulk-pointer");
+      fireEvent.click(await screen.findByRole("button", { name: /notes\.txt/i }));
+      fireEvent.click(screen.getByRole("button", { name: /draft\.md/i }), { ctrlKey: true });
+      const sizeToggle = screen.getByRole("button", { name: /Toggle icon and thumbnail size/ });
+      const sizeLabel = sizeToggle.getAttribute("aria-label");
+      fireEvent.keyDown(document.body, { key: "F2" });
+      const dialogElement = await screen.findByRole("dialog");
+      const dialog = within(dialogElement);
+      const [firstRow] = within(dialog.getByRole("listbox", { name: "Preview" })).getAllByRole("option");
+      const backdrop = dialogElement.previousElementSibling;
+
+      [dialogElement, dialog.getByRole("heading"), firstRow, backdrop].forEach((target) => {
+        fireEvent.mouseDown(target);
+        fireEvent.click(target);
+        fireEvent.contextMenu(target);
+        fireEvent.wheel(target, { ctrlKey: true, deltaY: -100 });
+      });
+
+      expect(getShownSelection()).toEqual(["C:\\notes.txt", "C:\\draft.md"]);
+      expect(sizeToggle).toHaveAttribute("aria-label", sizeLabel);
+      expect(screen.getAllByRole("dialog")).toHaveLength(1);
+      fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+      // The same wheel over the list does change it.
+      fireEvent.wheel(screen.getByRole("button", { name: /notes\.txt/i }), { ctrlKey: true, deltaY: -100 });
+      expect(sizeToggle).not.toHaveAttribute("aria-label", sizeLabel);
+    });
+
+    it("offers Retry for an item it could not rename, without taking the focus, and renames only that item again", async () => {
+      lockedPaths.add("C:\\draft.md");
+      const answer = Promise.withResolvers();
+      openChoiceMock.mockReturnValueOnce(answer.promise);
+      renderPaneUnderPointer("pane-bulk-retry");
+      fireEvent.click(await screen.findByRole("button", { name: /notes\.txt/i }));
+      fireEvent.click(screen.getByRole("button", { name: /draft\.md/i }), { ctrlKey: true });
+      fireEvent.keyDown(document.body, { key: "F2" });
+      await screen.findByRole("dialog");
+      await renameInDialog("x [C]");
+
+      await waitFor(() => {
+        expect(openChoiceMock).toHaveBeenCalledWith({
+          title: "1 of 2 items not renamed",
+          message: "'draft.md': The process cannot access the file because it is being used by another process. (os error 32)",
+          tone: "error",
+          choices: [{ id: "retry", label: "Retry" }],
+          cancelLabel: "Close",
+          takeFocus: false,
+        });
+      });
+      expect(await screen.findByRole("button", { name: /x 1\.txt/i })).toBeInTheDocument();
+      const callsBefore = invoke.mock.calls.length;
+      lockedPaths.delete("C:\\draft.md");
+
+      await act(async () => {
+        answer.resolve("retry");
+      });
+
+      expect(await screen.findByRole("button", { name: /x 2\.md/i })).toBeInTheDocument();
+      expect(getBulkRenameCalls(callsBefore)).toEqual([{
+        groups: [[{ path: "C:\\draft.md", newName: "x 2.md" }]],
+        jobId: null,
+        replay: false,
+      }]);
+    });
+
+    it("only tells, without Retry or the focus, about an item that is gone", async () => {
+      const baseInvoke = invoke.getMockImplementation();
+      invoke.mockImplementation(async (command, payload) => {
+        // Another program deletes draft.md just before the rename.
+        if (command === "rename_groups") await baseInvoke("delete_paths", { paths: ["C:\\draft.md"] });
+        return baseInvoke(command, payload);
+      });
+      renderPaneUnderPointer("pane-bulk-gone");
+      fireEvent.click(await screen.findByRole("button", { name: /notes\.txt/i }));
+      fireEvent.click(screen.getByRole("button", { name: /draft\.md/i }), { ctrlKey: true });
+      fireEvent.keyDown(document.body, { key: "F2" });
+      await screen.findByRole("dialog");
+      await renameInDialog("x [C]");
+
+      await waitFor(() => {
+        expect(pushNotificationMock).toHaveBeenCalledWith({
+          title: "1 of 2 items not renamed",
+          message: "'draft.md' no longer exists.",
+          tone: "error",
+          takeFocus: false,
+        });
+      });
+      expect(openChoiceMock).not.toHaveBeenCalled();
     });
   });
 
@@ -7185,6 +7753,32 @@ describe("FilesystemPanel", () => {
       fireEvent.click(todoTile);
       fireEvent.contextMenu(usersRun);
       expect(getShownSelection()).toEqual([]);
+    });
+
+    it("bulk renames tiles of an opened folder and of the top level together, numbered in reading order", async () => {
+      renderFoldableGrid({ expandedPaths: ["C:\\Users"] });
+      const todoTile = await screen.findByRole("button", { name: "todo.txt" });
+      fireEvent.click(screen.getByRole("button", { name: "notes.txt" }));
+      fireEvent.click(todoTile, { ctrlKey: true });
+      todoTile.focus();
+      fireEvent.keyDown(todoTile, { key: "F2" });
+      await screen.findByRole("dialog", { name: "Rename 2 items from 2 folders" });
+      expect(getPreviewRows().map(([oldName, , folder]) => [oldName, folder])).toEqual([
+        ["todo.txt", "Users"],
+        ["notes.txt", ""],
+      ]);
+      const callsBefore = invoke.mock.calls.length;
+
+      await renameInDialog("x [C]");
+
+      await waitFor(() => {
+        expect(getShownPaths()).toEqual(expect.arrayContaining(["C:\\Users\\x 1.txt", "C:\\x 2.txt"]));
+      });
+      expect(getBulkRenameCalls(callsBefore)).toEqual([{
+        groups: [[{ path: "C:\\Users\\todo.txt", newName: "x 1.txt" }], [{ path: "C:\\notes.txt", newName: "x 2.txt" }]],
+        jobId: expect.stringMatching(/^filesystem-transfer-/),
+        replay: false,
+      }]);
     });
   });
 });

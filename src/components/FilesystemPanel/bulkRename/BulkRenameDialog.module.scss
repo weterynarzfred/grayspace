@@ -1,0 +1,285 @@
+@use "../../../styles/variables" as *;
+@use "../../../styles/mixins" as *;
+
+// Under FloatingPopover (140) and the context menu (141), so notifications show above the dialog.
+.backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 130;
+  background: rgb(0 0 0 / 0.55);
+}
+
+.dialog {
+  position: fixed;
+  inset: 0;
+  z-index: 130;
+  margin: auto;
+  width: min(64rem, calc(100vw - 2rem));
+  height: min(40rem, calc(100vh - 2rem));
+  display: flex;
+  flex-direction: column;
+  border: 1px solid $border-secondary;
+  background: $bg-panel;
+  box-shadow: 0 8px 18px rgba(0, 0, 0, 0.35);
+  font-size: $font-size-small;
+  line-height: 1.3;
+  // The selects' arrows and the number fields' spinners are drawn by the system: light on black.
+  color-scheme: dark;
+
+  &:focus {
+    outline: none;
+  }
+}
+
+.title {
+  flex: 0 0 auto;
+  padding: 0.45rem 0.6rem;
+  border-bottom: 1px solid $border-default;
+  font-size: $font-size-small;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fields {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: center;
+  gap: 0.4rem 0.6rem;
+  padding: 0.6rem;
+  border-bottom: 1px solid $border-default;
+}
+
+.label {
+  color: $text-secondary;
+  white-space: nowrap;
+}
+
+.input {
+  width: 100%;
+  padding: 0.2rem 0.35rem;
+  border: 1px solid $border-secondary;
+  background: $bg-panel;
+  font-family: $font-mono;
+  font-size: $font-size-mono;
+
+  &:focus {
+    outline: 1px solid $accent-active;
+    outline-offset: -1px;
+  }
+}
+
+.invalidInput,
+.invalidInput:focus {
+  outline: 1px solid $text-warning;
+  outline-offset: -1px;
+}
+
+// Find and its toggles, joined like the search box and its '.*'.
+.findBox {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.toggle {
+  @include interactive-tile;
+  flex: 0 0 auto;
+  border: 1px solid $border-secondary;
+  border-left: none;
+  color: $text-secondary;
+  padding: 0 0.4rem;
+  font-family: $font-mono;
+  font-size: $font-size-mono;
+  white-space: nowrap;
+
+  &[aria-pressed="true"] {
+    background: $bg-accent;
+    color: $text-accent;
+  }
+}
+
+.fieldError,
+.hint {
+  grid-column: 2;
+  margin: -0.2rem 0 0;
+}
+
+.fieldError {
+  color: $text-warning;
+}
+
+.hint {
+  color: $text-tertiary;
+}
+
+.inlineFields {
+  grid-column: 2;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-width: 0;
+}
+
+.counterField {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  color: $text-secondary;
+}
+
+.counterInput {
+  width: 5rem;
+}
+
+.select {
+  padding: 0.15rem 0.3rem;
+  border: 1px solid $border-secondary;
+  background: $bg-panel;
+  cursor: pointer;
+
+  &:focus {
+    outline: 1px solid $accent-active;
+    outline-offset: -1px;
+  }
+}
+
+// The list window measures where the rows start by walking offsetParent up to this box, so it is
+// positioned (as .panelScrollBody is). Its rows and header are --row-height tall, set by the
+// preview from the height the window counts with.
+.preview {
+  --preview-columns: 1rem minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.8fr);
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  border-bottom: 1px solid $border-default;
+  scrollbar-color: rgb(255 255 255 / 0.35) transparent;
+}
+
+.previewWithFolders {
+  --preview-columns: 1rem minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.6fr) minmax(0, 0.8fr);
+}
+
+.row {
+  display: grid;
+  grid-template-columns: var(--preview-columns);
+  align-items: center;
+  gap: 0.6rem;
+  height: var(--row-height);
+  padding: 0 0.6rem;
+  font-family: $font-mono;
+  font-size: $font-size-mono;
+  // A leading space, or two in a row, is part of a name.
+  white-space: pre;
+
+  > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  input {
+    margin: 0;
+    accent-color: $accent-active;
+  }
+}
+
+.headerRow {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  border-bottom: 1px solid $border-default;
+  background: $bg-panel;
+  color: $text-secondary;
+  font-family: $font-sans;
+  font-size: $font-size-small;
+}
+
+.list:focus {
+  outline: none;
+}
+
+.stripedRow {
+  background-color: #fff1;
+}
+
+.unchangedRow {
+  color: $text-tertiary;
+}
+
+.activeRow {
+  background: $bg-selected;
+}
+
+.list:focus .activeRow {
+  outline: 1px solid $accent-active;
+  outline-offset: -1px;
+}
+
+.errorText {
+  color: $text-warning;
+}
+
+.warningText {
+  color: $text-accent;
+}
+
+.footer {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.45rem 0.6rem;
+}
+
+.summary {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin: 0 auto 0 0;
+  color: $text-secondary;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.blockedCount {
+  color: $text-warning;
+  text-decoration: underline;
+}
+
+// Takes only the room the summary and the buttons leave; the full text is in its title.
+.queueNote {
+  flex: 1 1 0;
+  min-width: 0;
+  margin: 0;
+  color: $text-accent-2;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+// Like the notification's action buttons. They keep their size: base.scss lets a button shrink
+// below its label.
+.button {
+  @include popover-action-button($full-width: false);
+  flex: none;
+  font-family: $font-mono;
+  font-size: $font-size-mono;
+  padding: 0.2rem 0.6rem;
+
+  &:hover {
+    @include popover-action-button-active;
+  }
+
+  &:disabled {
+    opacity: 0.55;
+    pointer-events: none;
+  }
+}
+
+.renameButton:not(:disabled) {
+  @include popover-action-button-active;
+}

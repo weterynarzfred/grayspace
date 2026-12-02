@@ -1,6 +1,6 @@
 use super::{
-  build_directory_page, filter_entries, read_sorted_directory_entries, sort_entries, FsEntry,
-  ListingSort,
+  build_directory_page, filter_entries, folder_names, read_sorted_directory_entries, sort_entries,
+  FsEntry, ListingSort,
 };
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -158,4 +158,40 @@ fn read_sorted_directory_entries_includes_size_and_modified_time() {
   assert_eq!(file.size_bytes, Some(5));
   assert!(file.modified_ms.is_some());
   assert!(!file.is_hidden);
+}
+
+#[test]
+fn folder_names_lists_every_name_hidden_ones_too_and_none_for_a_folder_it_cannot_read() {
+  let unique_id = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .expect("system time should be after unix epoch")
+    .as_nanos();
+  let test_root = std::env::temp_dir().join(format!("grayspace_folder_names_{unique_id}"));
+  fs::create_dir_all(test_root.join("sub")).expect("should create temp dirs");
+  for name in ["visible.txt", ".dotfile", "hidden.txt"] {
+    fs::write(test_root.join(name), "").expect("should create a file");
+  }
+  #[cfg(target_os = "windows")]
+  std::process::Command::new("attrib")
+    .arg("+h")
+    .arg(test_root.join("hidden.txt"))
+    .status()
+    .expect("should hide the file");
+  let paths = [
+    test_root.to_string_lossy().to_string(),
+    test_root.join("missing").to_string_lossy().to_string(),
+  ];
+
+  let mut names = folder_names(&paths);
+  let hidden_names: Vec<String> = read_sorted_directory_entries(&paths[0], ListingSort::default())
+    .expect("listing should succeed")
+    .into_iter()
+    .filter(|entry| entry.is_hidden)
+    .map(|entry| entry.name)
+    .collect();
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  names[0].sort();
+  assert_eq!(names, [vec![".dotfile", "hidden.txt", "sub", "visible.txt"], Vec::<&str>::new()]);
+  assert!(!hidden_names.is_empty(), "one of the names should be hidden");
 }

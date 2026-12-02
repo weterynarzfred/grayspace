@@ -32,7 +32,7 @@ export default function useFilesystemShellMenu({
         extended: context.extendedVerbs === true,
       });
       if (target.kind !== "items") return;
-      if (hostVerb === "rename") onRename(context.targetPath);
+      if (hostVerb === "rename") onRename(target.paths);
       if (hostVerb === "open" || hostVerb === "explore") onOpen(target.paths);
     } catch (error) {
       pushNotification?.({

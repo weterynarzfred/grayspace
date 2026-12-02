@@ -301,6 +301,32 @@ describe("filesystemOperationQueue", () => {
     expect(listen).toHaveBeenCalledTimes(2);
   });
 
+  it("takes the item count of a rename from its events, which count the groups done, while a move counts its own", async () => {
+    const rename = createGatedRun();
+    const move = createGatedRun();
+    const renameFinished = enqueue("tab-a", "Renaming 36 items", rename.run);
+    const moveFinished = enqueue("tab-b", "Moving", move.run);
+    const renameOperation = getTabOperations("tab-a").running;
+    const moveOperation = getTabOperations("tab-b").running;
+    setOperationProgress(renameOperation, { kind: "rename", itemsDone: 0, itemsTotal: 36, bytesDone: 0, bytesTotal: 0 });
+    setOperationProgress(moveOperation, { kind: "move", itemsDone: 1, itemsTotal: 2, bytesDone: 0, bytesTotal: 0 });
+
+    emitProgress({ jobId: renameOperation.id, bytesDone: 0, bytesTotal: 0, itemsDone: 2, itemsTotal: 36 });
+    emitProgress({ jobId: moveOperation.id, bytesDone: 10, bytesTotal: 40, itemsDone: 0, itemsTotal: 1 });
+
+    expect(getTabOperations("tab-a").running.progress).toEqual({
+      kind: "rename",
+      itemsDone: 2,
+      itemsTotal: 36,
+      bytesDone: 0,
+      bytesTotal: 0,
+    });
+    expect(getTabOperations("tab-b").running.progress).toMatchObject({ kind: "move", itemsDone: 1, bytesDone: 10 });
+    rename.finish();
+    move.finish();
+    await Promise.all([renameFinished, moveFinished]);
+  });
+
   it("keeps a stable snapshot between changes and one shared snapshot for idle tabs", () => {
     const idleSnapshot = getTabOperations("tab-a");
     expect(getTabOperations("tab-b")).toBe(idleSnapshot);

@@ -7,7 +7,9 @@ import FilesystemQueryInput from "./FilesystemQueryInput";
 import FilesystemPanelListContent from "./FilesystemPanelListContent";
 import FilesystemStatusMessages from "./FilesystemStatusMessages";
 import FilesystemOperationStatus from "./operations/FilesystemOperationStatus";
+import BulkRenameDialog from "./bulkRename/BulkRenameDialog";
 import { normalizeFilesystemPaneState } from "./filesystemPaneState";
+import { getEntriesInViewOrder } from "./filesystemPanelUtils";
 import { areSearchOptionsEqual, isSkippingFolders } from "./filesystemSearchOptions";
 import useFilesystemNavigation from "./hooks/useFilesystemNavigation";
 import useFilesystemPanelInteractions from "./hooks/useFilesystemPanelInteractions";
@@ -83,6 +85,8 @@ function FilesystemPanel({
   const [breadcrumbFocusRequestKey, setBreadcrumbFocusRequestKey] = useState(0);
   const [queryMode, setQueryMode] = useState("");
   const [queryFocusRequestKey, setQueryFocusRequestKey] = useState(0);
+  // The shown entries the bulk rename dialog is open for, in display order; null while it is closed.
+  const [bulkRenameDialogEntries, setBulkRenameDialogEntries] = useState(null);
   const [searchOptions, setSearchOptions] = useState(initialFilesystemStateRef.current.searchOptions);
   // Keeps the same object when nothing changed, so committing an unedited list does not rerun the search.
   const updateSearchOptions = (patch) => setSearchOptions((current) => {
@@ -153,6 +157,7 @@ function FilesystemPanel({
     deleteEntries,
     importExternalPaths,
     renameEntry,
+    bulkRenameEntries,
     createTextFile,
     createFolder,
     undoEntries,
@@ -371,7 +376,6 @@ function FilesystemPanel({
     handlePanelBackgroundClick,
     handlePanelBackgroundContextMenu,
     beginRenameEntry,
-    handleBeginRenameSelectedEntry,
     handleCreateTextFile,
     handleCreateFolder,
     handleEntryRenameCancel,
@@ -454,11 +458,17 @@ function FilesystemPanel({
       .filter((path) => treeData.entryPathSet.has(path));
     return shownContextPaths.length > 0 ? shownContextPaths : selectedEntryPaths;
   }, [selectedEntryPaths, treeData.entryPathSet]);
+  // One shown item is renamed in its row, several in the bulk rename dialog, in the order shown.
+  const renameEntries = useCallback((paths) => {
+    const shownEntries = getEntriesInViewOrder(treeData.entries, paths);
+    if (shownEntries.length === 1) beginRenameEntry(shownEntries[0].path);
+    if (shownEntries.length > 1) setBulkRenameDialogEntries(shownEntries);
+  }, [beginRenameEntry, treeData.entries]);
   const showShellMenu = useFilesystemShellMenu({
     currentPath,
     resolveSelectedPaths: resolveCommandSelectedEntryPaths,
     onOpen: openEntryPaths,
-    onRename: beginRenameEntry,
+    onRename: renameEntries,
     pushNotification,
   });
   const { copySelection, pasteEntries } = useFilesystemClipboardCommands({
@@ -612,7 +622,11 @@ function FilesystemPanel({
       if (targetPaneId && targetPaneId !== paneId) return;
 
       const commandHandlers = {
-        [COMMAND_IDS.FILESYSTEM_RENAME_SELECTED]: () => handleBeginRenameSelectedEntry(),
+        // F2 comes as renameSelected, from App's listener (which only knows the saved selection,
+        // and that can lag behind) or from the pane's own: what the pane shows selected decides
+        // between the inline box and bulk rename.
+        [COMMAND_IDS.FILESYSTEM_RENAME_SELECTED]: () => renameEntries(selectedEntryPaths),
+        [COMMAND_IDS.FILESYSTEM_BULK_RENAME]: () => renameEntries(selectedEntryPaths),
         [COMMAND_IDS.FILESYSTEM_COPY]: () => copySelection("copy", context),
         [COMMAND_IDS.FILESYSTEM_CUT]: () => copySelection("cut", context),
         [COMMAND_IDS.FILESYSTEM_PASTE]: () => pasteEntries(context),
@@ -656,7 +670,6 @@ function FilesystemPanel({
     };
   }, [
     copySelection,
-    handleBeginRenameSelectedEntry,
     handleCreateFolder,
     handleCreateTextFile,
     handleDeleteSelectedEntries,
@@ -667,9 +680,11 @@ function FilesystemPanel({
     openQueryInput,
     paneId,
     pasteEntries,
+    renameEntries,
     requestBreadcrumbInputFocus,
     resolveCreateCommandOptions,
     redoEntries,
+    selectedEntryPaths,
     showShellMenu,
     sortBy,
     toggleSortDirection,
@@ -719,190 +734,205 @@ function FilesystemPanel({
     "--entry-row-height": `${entryRowHeightPx}px`,
   }), [entryRowHeightPx, thumbnailSizePx]);
 
-  return <section
-    ref={setPanelNodeRef}
-    className={`${styles.panelContent} ${isPanelDropOver && isInternalDragActive ? styles.panelDropTarget : ""} ${isExternalDragOver ? styles.externalDropTarget : ""}`}
-    style={panelStyle}
-    aria-label="Filesystem panel"
-    data-filesystem-panel
-    data-drop-destination-path={currentPath || undefined}
-    onKeyDown={handlePanelKeyDown}
-    onWheel={handleCtrlWheel}
-  >
-    <PanelHeader
-      panelType={panelType}
-      panelLabel={panelLabel}
-      onPanelTypeChange={onPanelTypeChange}
+  return <>
+    <section
+      ref={setPanelNodeRef}
+      className={`${styles.panelContent} ${isPanelDropOver && isInternalDragActive ? styles.panelDropTarget : ""} ${isExternalDragOver ? styles.externalDropTarget : ""}`}
+      style={panelStyle}
+      aria-label="Filesystem panel"
+      data-filesystem-panel
+      data-drop-destination-path={currentPath || undefined}
+      onKeyDown={handlePanelKeyDown}
+      onWheel={handleCtrlWheel}
     >
-      <FilesystemOperationStatus tabId={tabId} />
-      <FilesystemStatusMessages
-        isBrowsing={isBrowsing}
-        isLoadingDrives={isLoadingDrives}
-        isLoadingEntries={isLoadingEntries}
-        error={error}
-      />
-      {queryMode && isBrowsing && <FilesystemQueryInput
-        mode={queryMode}
-        value={queryMode === "search" ? searchQuery : filter}
-        focusRequestKey={queryFocusRequestKey}
-        searchOptions={searchOptions}
-        onSearchOptionsChange={updateSearchOptions}
-        onChange={queryMode === "search" ? setSearchQuery : setFilter}
-        onModeChange={openQueryInput}
-        onClose={() => setQueryMode("")}
-        onSubmit={() => {
-          if (treeRows.length > 0) setSelectedPath(treeRows[0].entry.path);
-        }}
-      />}
-      <div>
-        <button
-          type="button"
-          className={styles.historyNavigationButton}
-          onClick={goBack}
-          onMouseDown={releaseFocusOnMouseDown}
-          title={HISTORY_BACK_BUTTON_TITLE}
-          aria-label={HISTORY_BACK_BUTTON_TITLE}
-          disabled={!canGoBack}
-        >←</button>
-        <button
-          type="button"
-          className={styles.historyNavigationButton}
-          onClick={goForward}
-          onMouseDown={releaseFocusOnMouseDown}
-          title={HISTORY_FORWARD_BUTTON_TITLE}
-          aria-label={HISTORY_FORWARD_BUTTON_TITLE}
-          disabled={!canGoForward}
-        >→</button>
-        <button
-          type="button"
-          className={styles.thumbnailSizeToggle}
-          onClick={() => stepThumbnailSize(1, { wrap: true })}
-          onMouseDown={releaseFocusOnMouseDown}
-          title={THUMBNAIL_SIZE_TOGGLE_TITLE}
-          aria-label={`Toggle icon and thumbnail size. Current: ${thumbnailSizePx}px`}
-        >{thumbnailSizePx}px</button>
+      <PanelHeader
+        panelType={panelType}
+        panelLabel={panelLabel}
+        onPanelTypeChange={onPanelTypeChange}
+      >
+        <FilesystemOperationStatus tabId={tabId} />
+        <FilesystemStatusMessages
+          isBrowsing={isBrowsing}
+          isLoadingDrives={isLoadingDrives}
+          isLoadingEntries={isLoadingEntries}
+          error={error}
+        />
+        {queryMode && isBrowsing && <FilesystemQueryInput
+          mode={queryMode}
+          value={queryMode === "search" ? searchQuery : filter}
+          focusRequestKey={queryFocusRequestKey}
+          searchOptions={searchOptions}
+          onSearchOptionsChange={updateSearchOptions}
+          onChange={queryMode === "search" ? setSearchQuery : setFilter}
+          onModeChange={openQueryInput}
+          onClose={() => setQueryMode("")}
+          onSubmit={() => {
+            if (treeRows.length > 0) setSelectedPath(treeRows[0].entry.path);
+          }}
+        />}
+        <div>
+          <button
+            type="button"
+            className={styles.historyNavigationButton}
+            onClick={goBack}
+            onMouseDown={releaseFocusOnMouseDown}
+            title={HISTORY_BACK_BUTTON_TITLE}
+            aria-label={HISTORY_BACK_BUTTON_TITLE}
+            disabled={!canGoBack}
+          >←</button>
+          <button
+            type="button"
+            className={styles.historyNavigationButton}
+            onClick={goForward}
+            onMouseDown={releaseFocusOnMouseDown}
+            title={HISTORY_FORWARD_BUTTON_TITLE}
+            aria-label={HISTORY_FORWARD_BUTTON_TITLE}
+            disabled={!canGoForward}
+          >→</button>
+          <button
+            type="button"
+            className={styles.thumbnailSizeToggle}
+            onClick={() => stepThumbnailSize(1, { wrap: true })}
+            onMouseDown={releaseFocusOnMouseDown}
+            title={THUMBNAIL_SIZE_TOGGLE_TITLE}
+            aria-label={`Toggle icon and thumbnail size. Current: ${thumbnailSizePx}px`}
+          >{thumbnailSizePx}px</button>
+        </div>
+      </PanelHeader>
+      <div
+        ref={panelScrollRef}
+        className={`${shellStyles.panelBody} ${styles.panelScrollBody} ${isTileView ? styles.gridPanelBody : ""} ${isDetailsView ? styles.detailsPanelBody : ""}`}
+        data-testid="filesystem-panel-scroll-container"
+        data-panel-scroll="true"
+        onClick={handlePanelBackgroundClick}
+        onContextMenuCapture={handlePanelBackgroundContextMenu}
+        onScroll={handlePanelScroll}
+      >
+        <FilesystemPanelListContent
+          paneId={paneId}
+          browse={{
+            isBrowsing,
+            isLoadingDrives,
+            isLoadingEntries,
+            error,
+            unmatchedFilter: filter && !isSearchActive && hasLoadedCurrentPath && entries.length === 0 ? filter : "",
+            search: isSearchActive
+              ? {
+                query: searchQuery.trim(),
+                status: searchStatus,
+                error: searchError,
+                resultCount: entries.length,
+                skipsFolders: isSkippingFolders(searchOptions),
+              }
+              : null,
+          }}
+          drives={{
+            items: drives,
+            selectedPathSet,
+            onSelect: setSelectedPath,
+            onOpen: selectDrive,
+            onMiddleClick: handleFolderPathMiddleClick,
+          }}
+          breadcrumbs={{
+            currentPath,
+            currentDrive,
+            onSelect: navigateWithExitConfirm,
+            onMiddleClick: handleFolderPathMiddleClick,
+            onPathSubmit: openFolderPath,
+            loadSubfoldersForPath,
+            focusPathInputRequestKey: breadcrumbFocusRequestKey,
+            activeDragPaths: effectiveActiveDragPaths,
+            getDropIdForPath: dnd.getBreadcrumbDropId,
+            workspaceFolderPathSet,
+            recentFoldersEntries,
+            isLoadingRecentFolders: recentFoldersLoading,
+            onSelectRecentFolder: openFolderPath,
+          }}
+          windowing={{
+            entryWindowAnchorRef,
+            isEnabled: isEntryWindowingEnabled,
+            topSpacerHeight,
+            bottomSpacerHeight,
+          }}
+          entries={{
+            rows: renderedRows,
+            selectedEntryPaths,
+            selectedEntryPathSet,
+            activeDragPathSet: effectiveActiveDragPathSet,
+            activeDropDestinationPath: effectiveActiveDropDestinationPath,
+            renamingPath,
+            thumbnailSrcByPath,
+            onToggleDirectoryExpanded: toggleDirectoryExpanded,
+            onEntryClick: handleEntryClick,
+            onEntryDoubleClick: handleEntryDoubleClick,
+            onEntryMiddleClick: handleEntryMiddleClick,
+            onEntryContextMenu: handleEntryContextMenu,
+            onEntryRenameSubmit: handleEntryRenameSubmit,
+            onEntryRenameCancel: handleEntryRenameCancel,
+          }}
+          drag={{
+            activeEntry: activeDragEntry,
+            activeEntries: activeDragEntries,
+            intent: dragIntent,
+          }}
+          viewType={viewType}
+          details={{
+            sortKey,
+            sortDescending,
+            onSort: sortBy,
+          }}
+          grid={{
+            entries: visibleGridEntries,
+            selectedPathSet,
+            thumbnailSrcByPath,
+            workspaceFolderPathSet,
+            containerRef: setGridElement,
+            columnCount: gridColumns,
+            minCellWidthPx: gridMinCellWidthPx,
+            previewSizePx: gridPreviewPx,
+            rowHeightPx: gridRowHeightPx,
+            anchorRef: gridAnchorRef,
+            topSpacerHeight: gridTopSpacerHeight,
+            bottomSpacerHeight: gridBottomSpacerHeight,
+            isWindowingEnabled: isGridWindowingEnabled,
+            renamingPath,
+            onEntryClick: handleEntryClick,
+            onEntryDoubleClick: handleEntryDoubleClick,
+            onEntryMiddleClick: handleEntryMiddleClick,
+            onEntryContextMenu: handleEntryContextMenu,
+            onEntryRenameSubmit: handleEntryRenameSubmit,
+            onEntryRenameCancel: handleEntryRenameCancel,
+          }}
+          foldable={{
+            lines: foldableGrid.lines,
+            containerRef: setGridElement,
+            anchorRef: foldableGridAnchorRef,
+            isWindowingEnabled: isFoldableGridWindowingEnabled,
+            topSpacerHeight: foldableGrid.topSpacerHeight,
+            bottomSpacerHeight: foldableGrid.bottomSpacerHeight,
+            tileLayouts: foldableGrid.tileLayouts,
+            minCellWidthPx: gridMinCellWidthPx,
+            folderLineHeightPx: foldableGrid.folderLineHeightPx,
+            selectedPathSet,
+            workspaceFolderPathSet,
+          }}
+        />
       </div>
-    </PanelHeader>
-    <div
-      ref={panelScrollRef}
-      className={`${shellStyles.panelBody} ${styles.panelScrollBody} ${isTileView ? styles.gridPanelBody : ""} ${isDetailsView ? styles.detailsPanelBody : ""}`}
-      data-testid="filesystem-panel-scroll-container"
-      data-panel-scroll="true"
-      onClick={handlePanelBackgroundClick}
-      onContextMenuCapture={handlePanelBackgroundContextMenu}
-      onScroll={handlePanelScroll}
-    >
-      <FilesystemPanelListContent
-        paneId={paneId}
-        browse={{
-          isBrowsing,
-          isLoadingDrives,
-          isLoadingEntries,
-          error,
-          unmatchedFilter: filter && !isSearchActive && hasLoadedCurrentPath && entries.length === 0 ? filter : "",
-          search: isSearchActive
-            ? {
-              query: searchQuery.trim(),
-              status: searchStatus,
-              error: searchError,
-              resultCount: entries.length,
-              skipsFolders: isSkippingFolders(searchOptions),
-            }
-            : null,
-        }}
-        drives={{
-          items: drives,
-          selectedPathSet,
-          onSelect: setSelectedPath,
-          onOpen: selectDrive,
-          onMiddleClick: handleFolderPathMiddleClick,
-        }}
-        breadcrumbs={{
-          currentPath,
-          currentDrive,
-          onSelect: navigateWithExitConfirm,
-          onMiddleClick: handleFolderPathMiddleClick,
-          onPathSubmit: openFolderPath,
-          loadSubfoldersForPath,
-          focusPathInputRequestKey: breadcrumbFocusRequestKey,
-          activeDragPaths: effectiveActiveDragPaths,
-          getDropIdForPath: dnd.getBreadcrumbDropId,
-          workspaceFolderPathSet,
-          recentFoldersEntries,
-          isLoadingRecentFolders: recentFoldersLoading,
-          onSelectRecentFolder: openFolderPath,
-        }}
-        windowing={{
-          entryWindowAnchorRef,
-          isEnabled: isEntryWindowingEnabled,
-          topSpacerHeight,
-          bottomSpacerHeight,
-        }}
-        entries={{
-          rows: renderedRows,
-          selectedEntryPaths,
-          selectedEntryPathSet,
-          activeDragPathSet: effectiveActiveDragPathSet,
-          activeDropDestinationPath: effectiveActiveDropDestinationPath,
-          renamingPath,
-          thumbnailSrcByPath,
-          onToggleDirectoryExpanded: toggleDirectoryExpanded,
-          onEntryClick: handleEntryClick,
-          onEntryDoubleClick: handleEntryDoubleClick,
-          onEntryMiddleClick: handleEntryMiddleClick,
-          onEntryContextMenu: handleEntryContextMenu,
-          onEntryRenameSubmit: handleEntryRenameSubmit,
-          onEntryRenameCancel: handleEntryRenameCancel,
-        }}
-        drag={{
-          activeEntry: activeDragEntry,
-          activeEntries: activeDragEntries,
-          intent: dragIntent,
-        }}
-        viewType={viewType}
-        details={{
-          sortKey,
-          sortDescending,
-          onSort: sortBy,
-        }}
-        grid={{
-          entries: visibleGridEntries,
-          selectedPathSet,
-          thumbnailSrcByPath,
-          workspaceFolderPathSet,
-          containerRef: setGridElement,
-          columnCount: gridColumns,
-          minCellWidthPx: gridMinCellWidthPx,
-          previewSizePx: gridPreviewPx,
-          rowHeightPx: gridRowHeightPx,
-          anchorRef: gridAnchorRef,
-          topSpacerHeight: gridTopSpacerHeight,
-          bottomSpacerHeight: gridBottomSpacerHeight,
-          isWindowingEnabled: isGridWindowingEnabled,
-          renamingPath,
-          onEntryClick: handleEntryClick,
-          onEntryDoubleClick: handleEntryDoubleClick,
-          onEntryMiddleClick: handleEntryMiddleClick,
-          onEntryContextMenu: handleEntryContextMenu,
-          onEntryRenameSubmit: handleEntryRenameSubmit,
-          onEntryRenameCancel: handleEntryRenameCancel,
-        }}
-        foldable={{
-          lines: foldableGrid.lines,
-          containerRef: setGridElement,
-          anchorRef: foldableGridAnchorRef,
-          isWindowingEnabled: isFoldableGridWindowingEnabled,
-          topSpacerHeight: foldableGrid.topSpacerHeight,
-          bottomSpacerHeight: foldableGrid.bottomSpacerHeight,
-          tileLayouts: foldableGrid.tileLayouts,
-          minCellWidthPx: gridMinCellWidthPx,
-          folderLineHeightPx: foldableGrid.folderLineHeightPx,
-          selectedPathSet,
-          workspaceFolderPathSet,
-        }}
-      />
-    </div>
-  </section>;
+    </section>
+    {/* Beside the section, not in it: the portal's events still reach its React parents,
+      and the section's Ctrl+wheel and the list's click and right-click handlers must not
+      get the dialog's. */}
+    {bulkRenameDialogEntries && <BulkRenameDialog
+      tabId={tabId}
+      currentPath={currentPath}
+      entries={bulkRenameDialogEntries}
+      onApply={(renames) => {
+        setBulkRenameDialogEntries(null);
+        bulkRenameEntries(renames);
+      }}
+      onClose={() => setBulkRenameDialogEntries(null)}
+    />}
+  </>;
 }
 
 export default FilesystemPanel;

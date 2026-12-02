@@ -1,46 +1,36 @@
-import { invoke } from "@tauri-apps/api/core";
 import { getParentDirectoryPath } from "../../../utils/pathWatch";
 import { getPathName } from "../hooks/filesystemEntryOperationUtils";
 import { addUndoEntry, getPaneHistory, replaceHistoryEntry } from "./filesystemOperationHistory";
 import { getOperationOutcome, notifyOperationFailure, runMovePairs } from "./filesystemOperationRunners";
+import { runRenameGroups } from "./filesystemRenameRunners";
 
 // Undo and redo of the pane's newest entry, run as operations of its tab. They start only while
 // nothing else runs in the tab, so the only other change to the pane's history meanwhile is an
 // immediate rename, which stays on top: undo replaces its own entry by identity, and redo puts
 // the redone entry below such renames.
-
-// Each rename done joins operation.renamedSteps, also when a later one fails, so the panes follow
-// the items to where they are.
-async function renameHistoryItems(operation, items, reverse) {
-  for (const item of reverse ? items.toReversed() : items) {
-    const step = reverse
-      ? { sourcePath: item.destinationPath, destinationPath: item.sourcePath }
-      : { sourcePath: item.sourcePath, destinationPath: item.destinationPath };
-    await invoke("rename_path", {
-      path: step.sourcePath,
-      newName: getPathName(step.destinationPath),
-      allowAdjustment: false,
-    });
-    operation.renamedSteps.push(step);
-  }
-}
+// A rename entry replays the steps it recorded; undo runs the inverse of each, last first. A
+// replay stops at the first group that fails, and a cancel skips the rest, so the groups done are
+// the first ones sent: the entry splits there, as a move entry does.
 
 export async function runUndo(operation, pushNotification) {
   const history = getPaneHistory(operation.paneKey);
   const entry = history.undo.at(-1);
 
   if (entry.kind === "rename") {
-    try {
-      await renameHistoryItems(operation, entry.items, true);
-    } catch (undoError) {
-      notifyOperationFailure(pushNotification, "Undo failed", undoError, "Failed to undo rename.");
-      return "failed";
-    }
-    // A rename stays in its folder.
-    operation.changedFolders = entry.items.map((item) => getParentDirectoryPath(item.sourcePath));
-    history.undo = replaceHistoryEntry(history.undo, entry, []);
-    history.redo.push(entry);
-    return "done";
+    const { groups } = entry;
+    const inverseGroups = groups.toReversed().map((steps) => steps.toReversed().map((step) => ({
+      path: step.destinationPath,
+      newName: getPathName(step.sourcePath),
+    })));
+    const { outcomes, doneGroups } = await runRenameGroups(operation, inverseGroups, { replay: true });
+    const notUndone = groups.slice(0, groups.length - doneGroups.length);
+    const undone = groups.slice(groups.length - doneGroups.length);
+    const stillToUndo = notUndone.length > 0 ? [{ ...entry, groups: notUndone }] : [];
+    if (undone.length > 0) history.redo.push({ ...entry, groups: undone });
+    history.undo = replaceHistoryEntry(history.undo, entry, stillToUndo);
+    const error = outcomes.find((outcome) => outcome.status === "failed")?.error;
+    if (error) notifyOperationFailure(pushNotification, "Undo failed", error, "Failed to undo rename.");
+    return getOperationOutcome(operation, error);
   }
 
   const { items } = entry;
@@ -78,16 +68,20 @@ export async function runRedo(operation, pushNotification) {
   const undoAtStart = history.undo;
 
   if (entry.kind === "rename") {
-    try {
-      await renameHistoryItems(operation, entry.items, false);
-    } catch (redoError) {
-      notifyOperationFailure(pushNotification, "Redo failed", redoError, "Failed to redo rename.");
-      return "failed";
-    }
-    operation.changedFolders = entry.items.map((item) => getParentDirectoryPath(item.sourcePath));
-    history.redo = replaceHistoryEntry(history.redo, entry, []);
-    addUndoEntry(history, entry, undoAtStart);
-    return "done";
+    const { groups } = entry;
+    const forwardGroups = groups.map((steps) => steps.map((step) => ({
+      path: step.sourcePath,
+      newName: getPathName(step.destinationPath),
+    })));
+    const { outcomes, doneGroups } = await runRenameGroups(operation, forwardGroups, { replay: true });
+    const redone = groups.slice(0, doneGroups.length);
+    const notRedone = groups.slice(doneGroups.length);
+    const stillToRedo = notRedone.length > 0 ? [{ ...entry, groups: notRedone }] : [];
+    if (redone.length > 0) addUndoEntry(history, { ...entry, groups: redone }, undoAtStart);
+    history.redo = replaceHistoryEntry(history.redo, entry, stillToRedo);
+    const error = outcomes.find((outcome) => outcome.status === "failed")?.error;
+    if (error) notifyOperationFailure(pushNotification, "Redo failed", error, "Failed to redo rename.");
+    return getOperationOutcome(operation, error);
   }
 
   const { items } = entry;

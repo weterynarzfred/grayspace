@@ -72,7 +72,7 @@ npm run tauri_dev
   * `Alt+ArrowRight` go forward in folder history
   * `Alt+Arrow Up` go one folder up (with workspace-exit confirmation when needed)
   * `Delete` delete selected item(s)
-  * `F2` rename selected file/folder
+  * `F2` rename selected file/folder in place; with several selected, opens bulk rename
   * `Ctrl+C` / `Ctrl+X` / `Ctrl+V` copy / cut / paste (shares the Windows clipboard)
   * `Ctrl+Shift+T` create text file and rename immediately
   * `Ctrl+Shift+N` create folder and rename immediately
@@ -103,7 +103,6 @@ npm run tauri_dev
 ### planned (inactive)
 
 * `Ctrl+Space` toggle active pane maximize
-* `F2` (multiple selection) bulk rename
 
 ## TODO
 
@@ -164,12 +163,17 @@ npm run tauri_dev
     * [ ] pdf (`pdfium-render` ?)
     * [ ] epub
 * [x] rename (F2)
-  * [ ] bulk rename
+  * [x] bulk rename: `F2` with several items selected, "Bulk Rename Selected Entries" in the context menu or palette, or Rename in the Windows menu; only shown items count (one left gets the inline box)
+    * rules, applied top to bottom: Find / Replace (`.*` regex with `$1` / `$<name>`, `Aa` match case, `1x` first match only; `Alt+R` / `Alt+C` / `Alt+F`), New name (`[N]` the name, `[C]` a counter with Start / Step / Digits; plain text numbers like Explorer, per folder: `Holiday (1).jpg`), Case, and what changes (name, extension, or both)
+    * live preview in the pane's order, with checkboxes to leave items out; invalid Windows names, two items getting one name in a folder (ignoring case) and names already on disk (hidden items too) block Rename; swaps, renumbering and case-only changes are fine; nothing is ever overwritten
+    * `Enter` renames (in Find / Replace it moves to the next field), `Ctrl+Enter` renames from anywhere, `F8` / `Shift+F8` next / previous blocked row (warnings once none is blocked), `Space` includes / excludes the preview's active row (a click picks it), `Esc` closes; no key reaches the panes behind it
+    * one operation of the tab (progress and Cancel, waits its turn); items that fail are listed, with Retry where another try could work (not for an item that is gone); one `Ctrl+Z` undoes the whole batch, `Ctrl+Y` redoes it
+    * the toggles and counter settings are kept for the session; Find, Replace, New name, Case and what changes start fresh
 * [x] copy / move / delete run in the background (progress and Cancel in the panel header)
   * [x] name conflicts ask: Replace (old item to the Recycle Bin once the new one is ready next to it; a folder onto a folder merges into it, same-named files inside are replaced the same way, but inside a merge a folder is never replaced by a file or link; a link (symlink / junction) in the destination is replaced, never written through; a linked folder in the source is copied as its contents, like Explorer, and a move on one drive moves the link itself; a folder that holds the item is not replaced, nor merged into where the merge would reach the item) / Keep both / Skip
   * [x] copying into the same folder keeps both
   * [x] merge folders on Replace (a move removes the source folders it empties and can be undone, also after a cancel or error; a cancelled or failed merge keeps what it already moved or copied, and an item it was about to replace stays in place)
-  * [x] operation queue: one per tab, run one at a time (tabs and windows run side by side); a copy, move, paste, drop or delete started while one runs waits its turn, rename and new file / folder run at once
+  * [x] operation queue: one per tab, run one at a time (tabs and windows run side by side); a copy, move, paste, drop, delete or bulk rename started while one runs waits its turn, a single rename and new file / folder run at once
     * name conflicts are asked when the operation starts, against the folder as it is then; the question of one that had to wait names it and leaves the keyboard alone
     * every filesystem pane of the tab shows a header line: the running operation with its progress and Cancel, then how many wait (hover for the list) and Cancel queued; when the running one fails or is cancelled while others wait, the queue pauses (`Paused · 2 queued`, Resume)
     * `Ctrl+Z` takes back the pane's newest waiting operation, which then never runs; otherwise undo and redo don't wait: they do nothing while an operation runs, and start at once ahead of a paused queue

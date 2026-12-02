@@ -1010,6 +1010,21 @@ describe("useFilesystemNavigation", () => {
     const directoryState = {
       "C:\\Users": [{ name: "todo.txt", path: "C:\\Users\\todo.txt", is_dir: false }],
     };
+    const renameOnDisk = (sourcePath, newName) => {
+      const parentPath = sourcePath.slice(0, sourcePath.lastIndexOf("\\"));
+      const sourceEntries = directoryState[parentPath] ?? [];
+      if (!sourceEntries.some((entry) => entry.path === sourcePath)) throw new Error("Source entry not found.");
+      if (sourceEntries.some((entry) => entry.path !== sourcePath && entry.name === newName)) {
+        throw new Error("Target already exists.");
+      }
+      const destinationPath = `${parentPath}\\${newName}`;
+      directoryState[parentPath] = sourceEntries.map((entry) => (
+        entry.path === sourcePath
+          ? { ...entry, name: newName, path: destinationPath }
+          : entry
+      ));
+      return destinationPath;
+    };
 
     invoke.mockImplementation(async (command, payload) => {
       if (command === "list_drives")
@@ -1029,31 +1044,19 @@ describe("useFilesystemNavigation", () => {
       }
 
       if (command === "rename_path") {
-        const sourcePath = payload?.path ?? "";
-        const newName = payload?.newName ?? "";
-        const parentPath = sourcePath.slice(0, sourcePath.lastIndexOf("\\"));
-        const sourceEntries = directoryState[parentPath] ?? [];
-        const sourceEntry = sourceEntries.find(entry => entry.path === sourcePath);
-        if (!sourceEntry) throw new Error("Source entry not found.");
-
-        const conflictEntry = sourceEntries.find((entry) => (
-          entry.path !== sourcePath && entry.name === newName
-        ));
-        if (conflictEntry && payload?.allowAdjustment === false) throw new Error("Target already exists.");
-        if (conflictEntry) throw new Error("Target already exists.");
-
-        const destinationPath = `${parentPath}\\${newName}`;
-        directoryState[parentPath] = sourceEntries.map((entry) => (
-          entry.path === sourcePath
-            ? { ...entry, name: newName, path: destinationPath }
-            : entry
-        ));
         return {
-          path: destinationPath,
-          name: newName,
-          requestedName: newName,
+          path: renameOnDisk(payload.path, payload.newName),
+          name: payload.newName,
+          requestedName: payload.newName,
           adjusted: false,
         };
+      }
+
+      if (command === "rename_groups") {
+        return payload.groups.map((steps) => {
+          steps.forEach((step) => renameOnDisk(step.path, step.newName));
+          return { status: "done" };
+        });
       }
 
       if (command === "filesystem_watch_start" || command === "filesystem_watch_stop")
@@ -1089,10 +1092,10 @@ describe("useFilesystemNavigation", () => {
     await waitFor(() => {
       expect(result.current.entries.map((entry) => entry.path)).toEqual(["C:\\Users\\todo.txt"]);
     });
-    expect(invoke).toHaveBeenCalledWith("rename_path", {
-      path: "C:\\Users\\renamed.txt",
-      newName: "todo.txt",
-      allowAdjustment: false,
+    expect(invoke).toHaveBeenCalledWith("rename_groups", {
+      groups: [[{ path: "C:\\Users\\renamed.txt", newName: "todo.txt" }]],
+      jobId: null,
+      replay: true,
     });
 
     await act(async () => {
@@ -1102,10 +1105,10 @@ describe("useFilesystemNavigation", () => {
     await waitFor(() => {
       expect(result.current.entries.map((entry) => entry.path)).toEqual(["C:\\Users\\renamed.txt"]);
     });
-    expect(invoke).toHaveBeenCalledWith("rename_path", {
-      path: "C:\\Users\\todo.txt",
-      newName: "renamed.txt",
-      allowAdjustment: false,
+    expect(invoke).toHaveBeenCalledWith("rename_groups", {
+      groups: [[{ path: "C:\\Users\\todo.txt", newName: "renamed.txt" }]],
+      jobId: null,
+      replay: true,
     });
   });
 
@@ -1507,6 +1510,7 @@ describe("useFilesystemNavigation", () => {
     onImport = async () => ({}),
     onMove = async () => ({ destination: null, merge: null }),
     onRename = async ({ path, newName }) => ({ path: path.replace(/[^\\]+$/, newName), name: newName, adjusted: false }),
+    onRenameGroups = async ({ groups }) => groups.map(() => ({ status: "done" })),
     onDelete = async () => null,
   } = {}) {
     invoke.mockImplementation(async (command, payload) => {
@@ -1524,6 +1528,7 @@ describe("useFilesystemNavigation", () => {
       if (command === "import_paths") return onImport(payload);
       if (command === "move_path") return onMove(payload);
       if (command === "rename_path") return onRename(payload);
+      if (command === "rename_groups") return onRenameGroups(payload);
       if (command === "delete_paths") return onDelete(payload);
       if (command === "filesystem_transfer_cancel") return null;
       if (command === "filesystem_watch_start" || command === "filesystem_watch_stop") return null;
@@ -1823,9 +1828,9 @@ describe("useFilesystemNavigation", () => {
 
     expect([undone, renameUndone]).toEqual(["done", "done"]);
     expect(getMoveCalls()).toEqual(["C:\\Users\\a.txt -> C:\\Archive", "C:\\Archive\\a.txt -> C:\\Users"]);
-    expect(invoke.mock.calls.filter(([command]) => command === "rename_path").map(([, payload]) => payload)).toEqual([
-      { path: "C:\\Users\\b.txt", newName: "c.txt" },
-      { path: "C:\\Users\\c.txt", newName: "b.txt", allowAdjustment: false },
+    expect(invoke.mock.calls.filter(([command]) => command === "rename_path" || command === "rename_groups")).toEqual([
+      ["rename_path", { path: "C:\\Users\\b.txt", newName: "c.txt" }],
+      ["rename_groups", { groups: [[{ path: "C:\\Users\\c.txt", newName: "b.txt" }]], jobId: null, replay: true }],
     ]);
     expect(getPaneHistory(getPaneHistoryKey(tabId, PANE_ID)).undo).toEqual([]);
   });
@@ -1877,10 +1882,10 @@ describe("useFilesystemNavigation", () => {
 
     expect(outcomes).toEqual(["done", "done", "done"]);
     expect(invoke.mock.calls.slice(callsBeforeUndo)
-      .filter(([command]) => command === "rename_path" || command === "move_path")
+      .filter(([command]) => command === "rename_groups" || command === "move_path")
       .map(([command, payload]) => (command === "move_path"
         ? `move ${payload.source} -> ${payload.destinationDir}`
-        : `rename ${payload.path} -> ${payload.newName}`)))
+        : `rename ${payload.groups[0][0].path} -> ${payload.groups[0][0].newName}`)))
       .toEqual([
         "rename C:\\Users\\d.txt -> c.txt",
         "move C:\\Archive\\a.txt -> C:\\Users",
@@ -2060,7 +2065,8 @@ describe("useFilesystemNavigation", () => {
     });
   });
 
-  // C:\Users holds the folder Photos, a.txt and b.txt; a rename on disk changes `usersEntries`.
+  // C:\Users holds the folder Photos, a.txt and b.txt; a rename on disk, rename_groups' too,
+  // changes `usersEntries`.
   function mockUsersWithPhotos() {
     const usersEntries = [
       { name: "Photos", path: "C:\\Users\\Photos", is_dir: true },
@@ -2072,6 +2078,13 @@ describe("useFilesystemNavigation", () => {
       if (command === "list_directory_page") {
         const entries = payload?.path === "C:\\Users" ? usersEntries.map((entry) => ({ ...entry })) : [];
         return { entries, hasMore: false, totalCount: entries.length };
+      }
+      if (command === "rename_groups") {
+        payload.groups.flat().forEach(({ path, newName }) => {
+          const index = usersEntries.findIndex((entry) => entry.path === path);
+          usersEntries[index] = { ...usersEntries[index], name: newName, path: `C:\\Users\\${newName}` };
+        });
+        return payload.groups.map(() => ({ status: "done" }));
       }
       if (command === "filesystem_watch_start" || command === "filesystem_watch_stop") return null;
       throw new Error(`Unhandled invoke: ${command}`);
@@ -2162,6 +2175,82 @@ describe("useFilesystemNavigation", () => {
     // From b.txt, the anchor, up to Photos.
     expect(selectRangeTo(pane, "C:\\Users\\Photos"))
       .toEqual(["C:\\Users\\Photos", "C:\\Users\\a.txt", "C:\\Users\\b.txt"]);
+  });
+
+  it("bulk renames as one operation of the tab named after its items, keeps them selected, and undoes them all at once", async () => {
+    mockUsersWithPhotos();
+    const answerUsers = invoke.getMockImplementation();
+    const labelsDuringRenames = [];
+    invoke.mockImplementation(async (command, payload) => {
+      if (command === "rename_groups") labelsDuringRenames.push(getTabOperations(tabId).running.label);
+      return answerUsers(command, payload);
+    });
+    const renameGroupsPayloads = () => invoke.mock.calls
+      .filter(([command]) => command === "rename_groups")
+      .map(([, payload]) => payload);
+    const { result } = renderNavigation({
+      currentDrive: "C:\\",
+      currentPath: "C:\\Users",
+      selectedPaths: ["C:\\Users\\a.txt", "C:\\Users\\Photos"],
+    });
+    await waitFor(() => {
+      expect(result.current.entries).toHaveLength(3);
+    });
+
+    let outcome;
+    await act(async () => {
+      outcome = await result.current.bulkRenameEntries([
+        { path: "C:\\Users\\a.txt", newName: "b.txt" },
+        { path: "C:\\Users\\b.txt", newName: "a.txt" },
+        { path: "C:\\Users\\Photos", newName: "Pictures" },
+      ]);
+    });
+    await waitFor(() => {
+      expect(result.current.entries.map((entry) => entry.path)).toContain("C:\\Users\\Pictures");
+    });
+
+    expect(outcome).toBe("done");
+    expect(labelsDuringRenames).toEqual(["Renaming 3 items"]);
+    const [renamePayload] = renameGroupsPayloads();
+    const temporaryName = renamePayload.groups[1][0].newName;
+    expect(temporaryName).toMatch(/^~grayspace-rename-/);
+    expect(renamePayload).toEqual({
+      groups: [
+        [{ path: "C:\\Users\\Photos", newName: "Pictures" }],
+        [
+          { path: "C:\\Users\\a.txt", newName: temporaryName },
+          { path: "C:\\Users\\b.txt", newName: "a.txt" },
+          { path: `C:\\Users\\${temporaryName}`, newName: "b.txt" },
+        ],
+      ],
+      jobId: expect.stringMatching(/^filesystem-transfer-/),
+      replay: false,
+    });
+    // The item that was a.txt is b.txt now, and stays selected through the listing that followed.
+    expect(result.current.selectedPaths).toEqual(["C:\\Users\\b.txt", "C:\\Users\\Pictures"]);
+
+    await act(async () => {
+      outcome = await result.current.undoEntries();
+    });
+    await waitFor(() => {
+      expect(result.current.entries.map((entry) => entry.path)).toContain("C:\\Users\\Photos");
+    });
+
+    expect(outcome).toBe("done");
+    expect(renameGroupsPayloads()[1]).toEqual({
+      groups: [
+        [
+          { path: "C:\\Users\\b.txt", newName: temporaryName },
+          { path: "C:\\Users\\a.txt", newName: "b.txt" },
+          { path: `C:\\Users\\${temporaryName}`, newName: "a.txt" },
+        ],
+        [{ path: "C:\\Users\\Pictures", newName: "Photos" }],
+      ],
+      jobId: expect.stringMatching(/^filesystem-transfer-/),
+      replay: true,
+    });
+    expect(result.current.selectedPaths).toEqual(["C:\\Users\\a.txt", "C:\\Users\\Photos"]);
+    expect(getPaneHistory(getPaneHistoryKey(tabId, PANE_ID)).undo).toEqual([]);
   });
 
   it("shows a Delete failed toast that leaves the focus alone, not an error in the status line", async () => {

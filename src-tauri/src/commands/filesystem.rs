@@ -17,7 +17,9 @@ mod watcher;
 
 pub use clipboard::{filesystem_clipboard_get, filesystem_clipboard_set};
 pub use external_dnd::{keyboard_modifier_state, start_external_drag};
-pub use listing::{list_directory, list_directory_page, FilesystemDirectoryListingState};
+pub use listing::{
+  list_directory, list_directory_page, list_folder_names, FilesystemDirectoryListingState,
+};
 pub use search::{
   filesystem_existing_paths, filesystem_search_cancel, filesystem_search_start,
   handle_search_window_destroyed,
@@ -26,7 +28,7 @@ pub use search::{
 pub use shell_menu::filesystem_show_shell_menu;
 pub use transfer::{
   delete_paths, filesystem_transfer_cancel, filesystem_transfer_conflicts, import_paths, move_path,
-  recreate_folders, remove_empty_folders, FilesystemTransferState,
+  recreate_folders, remove_empty_folders, rename_groups, FilesystemTransferState,
 };
 pub use watcher::{
   filesystem_watch_start, filesystem_watch_stop, handle_filesystem_window_destroyed,

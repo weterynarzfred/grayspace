@@ -13,9 +13,11 @@ use tauri::{Emitter, State};
 
 mod history_folders;
 mod merge;
+mod rename_groups;
 mod replace;
 
 pub use history_folders::{recreate_folders, remove_empty_folders};
+pub use rename_groups::rename_groups;
 
 const FILESYSTEM_TRANSFER_PROGRESS_EVENT: &str = "filesystem-transfer-progress";
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);

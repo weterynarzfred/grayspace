@@ -43,7 +43,7 @@ function updateProgressFromEvent({ payload }) {
     bytesDone: payload.bytesDone,
     bytesTotal: payload.bytesTotal,
     // A move runs one backend call per item, so it counts its items itself.
-    itemsDone: operation.progress.kind === "copy" ? payload.itemsDone : operation.progress.itemsDone,
+    itemsDone: operation.progress.kind === "move" ? operation.progress.itemsDone : payload.itemsDone,
   });
 }
 

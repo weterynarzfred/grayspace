@@ -9,9 +9,11 @@ import {
 } from "./filesystemOperationQueue";
 import styles from "../FilesystemPanel.module.scss";
 
+const PROGRESS_VERBS = { copy: "Copying", move: "Moving", rename: "Renaming" };
+
 // e.g. "Copying 2 of 5 items, 34% (1.2 GB of 3.4 GB)..."
 export function describeTransferProgress({ kind, itemsDone, itemsTotal, bytesDone, bytesTotal }) {
-  const verb = kind === "copy" ? "Copying" : "Moving";
+  const verb = PROGRESS_VERBS[kind];
   const items = itemsTotal > 1 ? ` ${Math.min(itemsDone + 1, itemsTotal)} of ${itemsTotal} items` : "";
   const bytes = bytesTotal > 0
     ? `, ${Math.floor((bytesDone / bytesTotal) * 100)}% (${formatEntrySize(bytesDone)} of ${formatEntrySize(bytesTotal)})`
@@ -20,7 +22,7 @@ export function describeTransferProgress({ kind, itemsDone, itemsTotal, bytesDon
 }
 
 // Without progress, the operation waits for its conflict answer, or has none to report (a delete,
-// the undo of a rename).
+// renames that run as one group).
 function describeRunningOperation({ label, progress, cancelRequested }) {
   if (cancelRequested) return "Cancelling...";
   if (progress) return describeTransferProgress(progress);
