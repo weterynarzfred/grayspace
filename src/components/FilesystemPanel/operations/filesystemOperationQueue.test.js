@@ -114,6 +114,14 @@ describe("filesystemOperationQueue", () => {
     expect(second.run.mock.calls[0][0].startsLater).toBe(true);
   });
 
+  it("starts an operation with nothing removed, changed or renamed yet, for its runner to fill in", async () => {
+    const run = vi.fn(async () => "done");
+
+    await enqueue("tab", "Renaming", run);
+
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({ removedPaths: [], changedFolders: [], renamedSteps: [] }));
+  });
+
   it("drops a waiting operation without running it, without pausing and without a finish event", async () => {
     const finishedOperations = [];
     onFilesystemOperationFinished((operation) => finishedOperations.push(operation.label));

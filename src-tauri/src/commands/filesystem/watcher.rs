@@ -2,16 +2,20 @@ use notify::{EventKind, RecursiveMode, Watcher};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
 use tauri::{Emitter, Manager, State};
 
 type FilesystemWatcher = notify::RecommendedWatcher;
 
 pub(super) struct ManagedFilesystemWatcher {
-  pub(super) _watcher: FilesystemWatcher,
+  /// `None` while suspended: the folder handle is closed, but the entry stays registered, so a
+  /// stop that arrives meanwhile really ends the watch.
+  pub(super) watcher: Option<FilesystemWatcher>,
   pub(super) canonical_path: PathBuf,
-  pub(super) window_label: String,
   pub(super) watch_id: String,
 }
 
@@ -77,10 +81,6 @@ fn create_emitting_filesystem_watcher(
   })
 }
 
-fn is_same_or_descendant_path(path: &Path, root: &Path) -> bool {
-  path == root || path.starts_with(root)
-}
-
 pub(super) fn remap_path_prefix(path: &Path, source: &Path, destination: &Path) -> PathBuf {
   if path == source {
     return destination.to_path_buf();
@@ -92,119 +92,147 @@ pub(super) fn remap_path_prefix(path: &Path, source: &Path, destination: &Path) 
   }
 }
 
-pub(super) fn drain_watchers_in_path_tree(
+/// A watch holds its folder open, and an open folder blocks renaming any folder above it ("Access
+/// is denied. (os error 5)"), so an operation first closes the handles of the watches it affects;
+/// their entries stay registered. Entries already suspended are left to the operation that
+/// suspended them. Returns the keys of the entries it suspended, for `resume_watchers`.
+pub(super) fn suspend_watchers_where(
   watchers: &mut HashMap<String, ManagedFilesystemWatcher>,
-  source_canonical_path: &Path,
-) -> Vec<ManagedFilesystemWatcher> {
-  let keys_to_remove: Vec<String> = watchers
-    .iter()
-    .filter_map(|(key, watcher)| {
-      is_same_or_descendant_path(&watcher.canonical_path, source_canonical_path)
-        .then_some(key.clone())
-    })
-    .collect();
-
-  let mut suspended = Vec::with_capacity(keys_to_remove.len());
-  for key in keys_to_remove {
-    if let Some(watcher) = watchers.remove(&key) {
-      suspended.push(watcher);
+  is_affected: impl Fn(&Path) -> bool,
+) -> Vec<String> {
+  let mut suspended_keys = Vec::new();
+  for (key, entry) in watchers.iter_mut() {
+    if entry.watcher.is_some() && is_affected(&entry.canonical_path) {
+      entry.watcher = None;
+      suspended_keys.push(key.clone());
     }
   }
-
-  suspended
+  suspended_keys
 }
 
-pub(super) fn drain_watchers_on_path(
+pub(super) fn suspend_watchers(
+  state: &State<FilesystemWatchState>,
+  is_affected: impl Fn(&Path) -> bool,
+) -> Result<Vec<String>, String> {
+  let mut watchers = state
+    .watchers
+    .lock()
+    .map_err(|_| "Failed to access filesystem watcher state.".to_string())?;
+  Ok(suspend_watchers_where(&mut watchers, is_affected))
+}
+
+/// Watches the entries of `keys` again, at the path `remap` gives for the one each had. An entry
+/// stopped or started again meanwhile is left as it is, and one that can't be watched at its new
+/// path is removed. Returns the watch ids it resumed.
+pub(super) fn resume_watchers_with(
   watchers: &mut HashMap<String, ManagedFilesystemWatcher>,
-  canonical_path: &Path,
-) -> Vec<ManagedFilesystemWatcher> {
-  let keys_to_remove: Vec<String> = watchers
-    .iter()
-    .filter_map(|(key, watcher)| (watcher.canonical_path == canonical_path).then_some(key.clone()))
-    .collect();
-  keys_to_remove.iter().filter_map(|key| watchers.remove(key)).collect()
+  keys: &[String],
+  remap: impl Fn(&Path) -> PathBuf,
+  mut create_watcher: impl FnMut(&str) -> Result<FilesystemWatcher, String>,
+) -> Vec<String> {
+  let mut resumed_watch_ids = Vec::new();
+  for key in keys {
+    let Some(entry) = watchers.get_mut(key).filter(|entry| entry.watcher.is_none()) else {
+      continue;
+    };
+    let path = remap(&entry.canonical_path);
+    let watched = create_watcher(&entry.watch_id).and_then(|mut watcher| {
+      watcher
+        .watch(&path, RecursiveMode::NonRecursive)
+        .map_err(|error| error.to_string())?;
+      Ok(watcher)
+    });
+
+    match watched {
+      Ok(watcher) => {
+        entry.watcher = Some(watcher);
+        entry.canonical_path = path;
+        resumed_watch_ids.push(entry.watch_id.clone());
+      }
+      Err(error) => {
+        eprintln!(
+          "[filesystem-watch] Failed to resume watcher for '{}': {}",
+          path.to_string_lossy(),
+          error
+        );
+        watchers.remove(key);
+      }
+    }
+  }
+  resumed_watch_ids
+}
+
+/// With `notify`, each resumed watch gets one event with no changed path, since it reported
+/// nothing while suspended.
+pub(super) fn resume_watchers(
+  state: &State<FilesystemWatchState>,
+  app_handle: &tauri::AppHandle,
+  keys: &[String],
+  remap: impl Fn(&Path) -> PathBuf,
+  notify: bool,
+) {
+  let resumed_watch_ids = match state.watchers.lock() {
+    Ok(mut watchers) => resume_watchers_with(&mut watchers, keys, remap, |watch_id| {
+      create_emitting_filesystem_watcher(app_handle.clone(), watch_id.to_string())
+    }),
+    Err(_) => {
+      eprintln!("[filesystem-watch] Failed to resume suspended watchers.");
+      return;
+    }
+  };
+
+  if notify {
+    for watch_id in resumed_watch_ids {
+      let _ = app_handle.emit(
+        FILESYSTEM_WATCH_EVENT,
+        FilesystemWatchEventPayload {
+          watch_id,
+          changed_path: String::new(),
+        },
+      );
+    }
+  }
+}
+
+/// notify closes the folder handle of a dropped watcher on its own thread, a moment later, so an
+/// operation that fails on a handle still open (access denied or a sharing violation) gets one
+/// more try.
+pub(super) fn retry_while_handles_close<T>(
+  mut operation: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+  match operation() {
+    Err(error) if matches!(error.raw_os_error(), Some(5 | 32)) => {
+      thread::sleep(Duration::from_millis(150));
+      operation()
+    }
+    result => result,
+  }
 }
 
 /// A watch on a folder that was removed stays on the removed folder and reports nothing once a
-/// new folder is created at its path; this starts the watches on exactly that path again.
+/// new folder is created at its path; this starts the watches on exactly that path again, not
+/// the ones inside it. Returns the watch ids it restarted.
+pub(super) fn restart_watchers_on_path_with(
+  watchers: &mut HashMap<String, ManagedFilesystemWatcher>,
+  canonical_path: &Path,
+  create_watcher: impl FnMut(&str) -> Result<FilesystemWatcher, String>,
+) -> Vec<String> {
+  let stale_keys = suspend_watchers_where(watchers, |watched| watched == canonical_path);
+  resume_watchers_with(watchers, &stale_keys, Path::to_path_buf, create_watcher)
+}
+
 pub(super) fn restart_watchers_on_path(
   state: &State<FilesystemWatchState>,
   app_handle: &tauri::AppHandle,
   canonical_path: &Path,
 ) {
-  let stale_watchers = match state.watchers.lock() {
-    Ok(mut watchers) => drain_watchers_on_path(&mut watchers, canonical_path),
-    Err(_) => return,
+  let Ok(mut watchers) = state.watchers.lock() else {
+    eprintln!("[filesystem-watch] Failed to restart watchers.");
+    return;
   };
-  restore_suspended_watchers(state, app_handle, canonical_path, canonical_path, stale_watchers);
-}
-
-pub(super) fn suspend_watchers_for_path(
-  state: &State<FilesystemWatchState>,
-  source_canonical_path: &Path,
-) -> Result<Vec<ManagedFilesystemWatcher>, String> {
-  let mut watchers = state
-    .watchers
-    .lock()
-    .map_err(|_| "Failed to access filesystem watcher state.".to_string())?;
-  Ok(drain_watchers_in_path_tree(&mut watchers, source_canonical_path))
-}
-
-pub(super) fn restore_suspended_watchers(
-  state: &State<FilesystemWatchState>,
-  app_handle: &tauri::AppHandle,
-  source_canonical_path: &Path,
-  destination_canonical_path: &Path,
-  suspended_watchers: Vec<ManagedFilesystemWatcher>,
-) {
-  let mut restored = Vec::new();
-  for suspended in suspended_watchers {
-    let remapped_path = remap_path_prefix(
-      &suspended.canonical_path,
-      source_canonical_path,
-      destination_canonical_path,
-    );
-
-    let mut watcher = match create_emitting_filesystem_watcher(
-      app_handle.clone(),
-      suspended.watch_id.clone(),
-    ) {
-      Ok(watcher) => watcher,
-      Err(error) => {
-        eprintln!("[filesystem-watch] Failed to recreate watcher: {error}");
-        continue;
-      }
-    };
-
-    if let Err(error) = watcher.watch(&remapped_path, RecursiveMode::NonRecursive) {
-      eprintln!(
-        "[filesystem-watch] Failed to restore watcher for '{}': {}",
-        remapped_path.to_string_lossy(),
-        error
-      );
-      continue;
-    }
-
-    restored.push(ManagedFilesystemWatcher {
-      _watcher: watcher,
-      canonical_path: remapped_path,
-      window_label: suspended.window_label,
-      watch_id: suspended.watch_id,
-    });
-  }
-
-  let mut watchers = match state.watchers.lock() {
-    Ok(guard) => guard,
-    Err(_) => {
-      eprintln!("[filesystem-watch] Failed to reinsert restored watchers.");
-      return;
-    }
-  };
-
-  for watcher in restored {
-    let watcher_key = watch_state_key(&watcher.window_label, &watcher.watch_id);
-    watchers.insert(watcher_key, watcher);
-  }
+  restart_watchers_on_path_with(&mut watchers, canonical_path, |watch_id| {
+    create_emitting_filesystem_watcher(app_handle.clone(), watch_id.to_string())
+  });
 }
 
 #[tauri::command]
@@ -226,8 +254,7 @@ pub fn filesystem_watch_start(
 
   let canonical_watch_path = fs::canonicalize(&watch_path).map_err(|error| error.to_string())?;
   let app_handle = window.app_handle().clone();
-  let window_label = window.label().to_string();
-  let watcher_key = watch_state_key(&window_label, normalized_watch_id);
+  let watcher_key = watch_state_key(window.label(), normalized_watch_id);
   let watched_id = normalized_watch_id.to_string();
 
   let mut watcher = create_emitting_filesystem_watcher(app_handle, watched_id.clone())?;
@@ -243,9 +270,8 @@ pub fn filesystem_watch_start(
   watchers.insert(
     watcher_key,
     ManagedFilesystemWatcher {
-      _watcher: watcher,
+      watcher: Some(watcher),
       canonical_path: canonical_watch_path,
-      window_label,
       watch_id: watched_id,
     },
   );

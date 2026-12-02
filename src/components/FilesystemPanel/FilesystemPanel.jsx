@@ -185,6 +185,7 @@ function FilesystemPanel({
     expandDirectory,
     remapRenamedPath,
   } = useFilesystemTree({
+    tabId,
     currentPath,
     rootEntries: entries,
     initialExpandedPaths: initialFilesystemStateRef.current.expandedPaths,

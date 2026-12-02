@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { isPathInsideRoot, isSamePath, normalizePathForComparison } from "../../../utils/pathWatch";
+import { createPathRemapper, isPathInsideRoot, isSamePath } from "../../../utils/pathWatch";
+import { onFilesystemOperationFinished } from "../operations/filesystemOperationQueue";
+import { getPathName } from "./filesystemEntryOperationUtils";
 import useFilesystemDirectoryWatcher from "./useFilesystemDirectoryWatcher";
 
 function flattenEntries({
@@ -65,37 +67,13 @@ function prunePathMapByRoot(pathMap, rootPath) {
   return hasPruned ? nextPathMap : pathMap;
 }
 
-function getPathName(path) {
-  if (typeof path !== "string" || !path) return "";
-
-  const trimmedPath = path.replace(/[\\/]+$/, "");
-  const separatorIndex = Math.max(trimmedPath.lastIndexOf("\\"), trimmedPath.lastIndexOf("/"));
-  if (separatorIndex < 0) return trimmedPath;
-  return trimmedPath.slice(separatorIndex + 1);
-}
-
-function replacePathPrefix(path, sourcePath, destinationPath) {
-  if (typeof path !== "string" || !path) return path;
-
-  const normalizedPath = normalizePathForComparison(path);
-  const normalizedSourcePath = normalizePathForComparison(sourcePath);
-  if (!normalizedPath || !normalizedSourcePath) return path;
-
-  if (normalizedPath === normalizedSourcePath) return destinationPath;
-  if (!normalizedPath.startsWith(`${normalizedSourcePath}/`)) return path;
-
-  const normalizedSuffix = normalizedPath.slice(normalizedSourcePath.length + 1);
-  const normalizedDestinationPath = destinationPath.replace(/[\\/]+$/, "");
-  const separator = normalizedDestinationPath.includes("\\") ? "\\" : "/";
-  return `${normalizedDestinationPath}${separator}${normalizedSuffix.replaceAll("/", separator)}`;
-}
-
-function remapPathMap(pathMap, sourcePath, destinationPath) {
+// `remap` comes from createPathRemapper. The same map when no key moved.
+function remapPathMap(pathMap, remap) {
   let hasChanges = false;
   const nextPathMap = {};
 
   Object.entries(pathMap).forEach(([path, value]) => {
-    const remappedPath = replacePathPrefix(path, sourcePath, destinationPath);
+    const remappedPath = remap(path);
     if (remappedPath !== path) hasChanges = true;
     nextPathMap[remappedPath] = value;
   });
@@ -103,26 +81,23 @@ function remapPathMap(pathMap, sourcePath, destinationPath) {
   return hasChanges ? nextPathMap : pathMap;
 }
 
-function remapDirectoryEntries(directoryEntriesByPath, sourcePath, destinationPath) {
+function remapDirectoryEntries(directoryEntriesByPath, remap) {
   let hasAnyChanges = false;
   const nextDirectoryEntriesByPath = {};
 
   Object.entries(directoryEntriesByPath).forEach(([directoryPath, entries]) => {
-    const remappedDirectoryPath = replacePathPrefix(directoryPath, sourcePath, destinationPath);
+    const remappedDirectoryPath = remap(directoryPath);
     if (remappedDirectoryPath !== directoryPath) hasAnyChanges = true;
 
     let hasEntryChanges = false;
     const remappedEntries = entries.map((entry) => {
-      const remappedEntryPath = replacePathPrefix(entry.path, sourcePath, destinationPath);
+      const remappedEntryPath = remap(entry.path);
       if (remappedEntryPath === entry.path) return entry;
       hasEntryChanges = true;
-
-      const remappedName = isSamePath(entry.path, sourcePath)
-        ? getPathName(remappedEntryPath) || entry.name
-        : entry.name;
+      // A renamed entry takes its new name; one inside a renamed folder keeps its own.
       return {
         ...entry,
-        name: remappedName,
+        name: getPathName(remappedEntryPath),
         path: remappedEntryPath,
       };
     });
@@ -137,6 +112,7 @@ function remapDirectoryEntries(directoryEntriesByPath, sourcePath, destinationPa
 }
 
 export default function useFilesystemTree({
+  tabId = "",
   currentPath = "",
   rootEntries = [],
   initialExpandedPaths = [],
@@ -233,14 +209,38 @@ export default function useFilesystemTree({
     setExpandedByPath((prev) => (prev[directoryPath] ? prev : { ...prev, [directoryPath]: true }));
     if (directoryEntriesByPathRef.current[directoryPath]) relistDirectory(directoryPath);
   }, [relistDirectory]);
-  const remapRenamedPath = useCallback((sourcePath, destinationPath) => {
-    if (!sourcePath || !destinationPath) return;
-    if (isSamePath(sourcePath, destinationPath)) return;
-
-    setExpandedByPath(prev => remapPathMap(prev, sourcePath, destinationPath));
-    setDirectoryEntriesByPath(prev => remapDirectoryEntries(prev, sourcePath, destinationPath));
-    setLoadingByPath(prev => remapPathMap(prev, sourcePath, destinationPath));
+  // Moves the opened folders and the cached listings, with their entries' paths and names, to
+  // where renames took them. `remap` comes from createPathRemapper. A listing still loading
+  // finishes under its old path, so a moved folder is no longer marked as loading and the load
+  // effect lists it again under its new path.
+  const remapCachedPaths = useCallback((remap) => {
+    setExpandedByPath(prev => remapPathMap(prev, remap));
+    setDirectoryEntriesByPath(prev => remapDirectoryEntries(prev, remap));
+    setLoadingByPath((prev) => {
+      const movedPaths = Object.keys(prev).filter((path) => remap(path) !== path);
+      if (movedPaths.length === 0) return prev;
+      const next = { ...prev };
+      movedPaths.forEach((path) => delete next[path]);
+      return next;
+    });
   }, []);
+  // Compared exactly, so a case-only rename moves the cache too.
+  const remapRenamedPath = useCallback((sourcePath, destinationPath) => {
+    if (sourcePath === destinationPath) return;
+    remapCachedPaths(createPathRemapper([{ sourcePath, destinationPath }]));
+  }, [remapCachedPaths]);
+  // Every pane of the tab follows the renames of the tab's operations (undo and redo) here, then
+  // lists again the changed folders it holds. Watcher events can't be relied on for that: the
+  // watcher starts over on the new paths and drops the refreshes it had pending.
+  useEffect(() => onFilesystemOperationFinished((operation) => {
+    if (operation.tabId !== tabId) return;
+    const remap = createPathRemapper(operation.renamedSteps);
+    if (operation.renamedSteps.length > 0) remapCachedPaths(remap);
+    Object.keys(directoryEntriesByPathRef.current)
+      .map(remap)
+      .filter((directoryPath) => operation.changedFolders.some((folder) => isSamePath(folder, directoryPath)))
+      .forEach(relistDirectory);
+  }), [relistDirectory, remapCachedPaths, tabId]);
 
   const expandedDirectoryPaths = useMemo(() => (
     Object.keys(expandedByPath).filter((path) => expandedByPath[path] === true)

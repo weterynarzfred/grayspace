@@ -253,8 +253,9 @@ describe("FilesystemPanel", () => {
         const extension = extensionIndex > 0 ? requestedName.slice(extensionIndex) : "";
         let suffixCounter = 1;
 
+        // As on Windows: names that differ only in case clash, except with the item itself.
         const hasNameConflict = (candidateName) => sourceEntries.some((entry) => (
-          entry.path !== sourcePath && entry.name === candidateName
+          entry.path !== sourcePath && entry.name.toLowerCase() === candidateName.toLowerCase()
         ));
         while (hasNameConflict(resolvedName)) {
           if (!allowAdjustment) {
@@ -5108,6 +5109,228 @@ describe("FilesystemPanel", () => {
     await flushPromises();
 
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+  });
+
+  async function renameWithF2(name, newName) {
+    const button = await screen.findByRole("button", { name });
+    fireEvent.click(button);
+    button.focus();
+    fireEvent.keyDown(button, { key: "F2" });
+    await commitRename(screen, newName);
+  }
+
+  it("keeps the listing on screen when the backend refuses an inline rename, and says why in a toast", async () => {
+    const reason = "The name cannot end with a dot or a space.";
+    const baseInvoke = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command, payload) => {
+      if (command === "rename_path" && payload.newName === "foo.") throw reason;
+      return baseInvoke(command, payload);
+    });
+    renderFilesystemPanel({ filesystemState: { currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0 } });
+
+    await renameWithF2(/notes\.txt/i, "foo.");
+
+    expect(pushNotificationMock).toHaveBeenCalledWith({ title: "Rename failed", message: reason, tone: "error" });
+    expect(screen.getByRole("button", { name: /notes\.txt/i })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("button", { name: /draft\.md/i })).toBeInTheDocument();
+    expect(screen.queryByText(reason)).not.toBeInTheDocument();
+  });
+
+  it("keeps a renamed item selected under its new name once the folder is listed again, tells the tab of it, and ranges from it", async () => {
+    const onTabSelectedFilesChange = vi.fn();
+    renderFilesystemPanel({
+      tabId: "tab-rename-selection",
+      filesystemState: { currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0 },
+      onTabSelectedFilesChange,
+    });
+
+    await renameWithF2(/notes\.txt/i, "renamed.txt");
+
+    expect(getShownSelection()).toEqual(["C:\\renamed.txt"]);
+    // With its kind, so the preview follows the file.
+    expect(onTabSelectedFilesChange).toHaveBeenLastCalledWith({
+      selectedPaths: ["C:\\renamed.txt"],
+      selectedEntryKinds: { "C:\\renamed.txt": "file" },
+      previewOpenMode: "ephemeral",
+    });
+    // It is the anchor of a Shift+click range.
+    fireEvent.click(screen.getByRole("button", { name: /draft\.md/i }), { shiftKey: true });
+    expect(getShownSelection()).toEqual(["C:\\renamed.txt", "C:\\draft.md"]);
+  });
+
+  it("keeps a folder opened inside a renamed folder open, with its items' paths in their own case", async () => {
+    // Projects holds Plan.md, wherever Projects is.
+    const baseInvoke = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command, payload) => (
+      command === "list_directory" && payload.path.endsWith("\\Projects")
+        ? [{ name: "Plan.md", path: `${payload.path}\\Plan.md`, is_dir: false }]
+        : baseInvoke(command, payload)
+    ));
+    renderFilesystemPanel({
+      filesystemState: {
+        currentDrive: "C:\\",
+        currentPath: "C:\\",
+        scrollTop: 0,
+        expandedPaths: ["C:\\Users", "C:\\Users\\Projects"],
+      },
+    });
+    await screen.findByRole("button", { name: /Plan\.md/i });
+
+    await renameWithF2(/Users/i, "People");
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Projects/i })).toHaveAttribute("data-context-id", "C:\\People\\Projects");
+    });
+    expect(screen.getByRole("button", { name: /Plan\.md/i }))
+      .toHaveAttribute("data-context-id", "C:\\People\\Projects\\Plan.md");
+  });
+
+  it("keeps a folder open through a rename that changes only its case", async () => {
+    renderFilesystemPanel({
+      filesystemState: { currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0, expandedPaths: ["C:\\Users"] },
+    });
+    await screen.findByRole("button", { name: /todo\.txt/i });
+
+    await renameWithF2(/Users/i, "USERS");
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /USERS/ })).toHaveAttribute("data-context-id", "C:\\USERS");
+    });
+    expect(screen.getByRole("button", { name: /todo\.txt/i })).toHaveAttribute("data-context-id", "C:\\USERS\\todo.txt");
+  });
+
+  it("undoes a rename that changed only the case of a name", async () => {
+    renderFilesystemPanel({ filesystemState: { currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0 } });
+    await renameWithF2(/notes\.txt/i, "Notes.txt");
+    const renamedButton = await screen.findByRole("button", { name: /Notes\.txt/ });
+    renamedButton.focus();
+    const callsBefore = invoke.mock.calls.length;
+
+    fireEvent.keyDown(renamedButton, { key: "z", ctrlKey: true });
+
+    expect(await screen.findByRole("button", { name: /notes\.txt/ })).toHaveAttribute("data-context-id", "C:\\notes.txt");
+    expect(getUndoAndRedoRenames(callsBefore)).toEqual(["C:\\Notes.txt -> notes.txt"]);
+  });
+
+  it("keeps a renamed folder open and selected when its rename is undone, and when it is redone", async () => {
+    renderFilesystemPanel({
+      tabId: "tab-undo-folder-rename",
+      filesystemState: { currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0, expandedPaths: ["C:\\Users"] },
+    });
+    await screen.findByRole("button", { name: /todo\.txt/i });
+    await renameWithF2(/Users/i, "People");
+    const peopleButton = await screen.findByRole("button", { name: /People/i });
+    fireEvent.click(peopleButton);
+    peopleButton.focus();
+
+    fireEvent.keyDown(peopleButton, { key: "z", ctrlKey: true });
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /todo\.txt/i })).toHaveAttribute("data-context-id", "C:\\Users\\todo.txt");
+    });
+    expect(getShownSelection()).toEqual(["C:\\Users"]);
+
+    const usersButton = screen.getByRole("button", { name: /Users/i });
+    usersButton.focus();
+    fireEvent.keyDown(usersButton, { key: "y", ctrlKey: true });
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /todo\.txt/i })).toHaveAttribute("data-context-id", "C:\\People\\todo.txt");
+    });
+    expect(getShownSelection()).toEqual(["C:\\People"]);
+  });
+
+  it("lists an opened folder again when an undo renames a folder opened in it, as the watchers start over and drop what they had pending", async () => {
+    renderFilesystemPanel({
+      tabId: "tab-undo-relist",
+      filesystemState: {
+        currentDrive: "C:\\",
+        currentPath: "C:\\",
+        scrollTop: 0,
+        expandedPaths: ["C:\\Users", "C:\\Users\\Projects"],
+      },
+    });
+    await screen.findByRole("button", { name: /todo\.txt/i });
+    await renameWithF2(/Projects/i, "Work");
+    const workButton = await screen.findByRole("button", { name: /Work/i });
+    // Made by another program meanwhile: its watcher event is still pending when the undo moves
+    // the opened Work back to Projects.
+    const baseInvoke = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command, payload) => {
+      const result = await baseInvoke(command, payload);
+      return command === "list_directory" && payload.path === "C:\\Users"
+        ? [...result, { name: "new.txt", path: "C:\\Users\\new.txt", is_dir: false }]
+        : result;
+    });
+    workButton.focus();
+
+    fireEvent.keyDown(workButton, { key: "z", ctrlKey: true });
+
+    expect(await screen.findByRole("button", { name: /new\.txt/i })).toHaveAttribute("data-context-id", "C:\\Users\\new.txt");
+    expect(screen.getByRole("button", { name: /Projects/i })).toHaveAttribute("data-context-id", "C:\\Users\\Projects");
+  });
+
+  it("leaves the tab on an item clicked while the rename that click ended is still running", async () => {
+    const onTabSelectedFilesChange = vi.fn();
+    const renameGate = Promise.withResolvers();
+    const baseInvoke = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command, payload) => {
+      if (command === "rename_path") await renameGate.promise;
+      return baseInvoke(command, payload);
+    });
+    renderFilesystemPanel({
+      tabId: "tab-rename-click",
+      filesystemState: { currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0 },
+      onTabSelectedFilesChange,
+    });
+    const notesButton = await screen.findByRole("button", { name: /notes\.txt/i });
+    fireEvent.click(notesButton);
+    notesButton.focus();
+    fireEvent.keyDown(notesButton, { key: "F2" });
+    const renameInput = await screen.findByRole("textbox");
+    fireEvent.change(renameInput, { target: { value: "renamed.txt" } });
+
+    // The click on draft.md ends the rename: the box loses focus first.
+    fireEvent.blur(renameInput);
+    fireEvent.click(screen.getByRole("button", { name: /draft\.md/i }));
+    await act(async () => renameGate.resolve());
+    await screen.findByRole("button", { name: /renamed\.txt/i });
+    await flushPromises();
+
+    expect(getShownSelection()).toEqual(["C:\\draft.md"]);
+    expect(onTabSelectedFilesChange.mock.lastCall[0].selectedPaths).toEqual(["C:\\draft.md"]);
+  });
+
+  it("lists a folder under its new path when an undo renames the folder holding it while it is still loading", async () => {
+    // Projects holds Plan.md, wherever Projects is; its first listing under People hangs.
+    const listingGate = Promise.withResolvers();
+    const baseInvoke = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command, payload) => {
+      if (command !== "list_directory" || !payload.path.endsWith("\\Projects")) return baseInvoke(command, payload);
+      if (payload.path === "C:\\People\\Projects") await listingGate.promise;
+      return [{ name: "Plan.md", path: `${payload.path}\\Plan.md`, is_dir: false }];
+    });
+    renderFilesystemPanel({
+      tabId: "tab-undo-loading",
+      filesystemState: { currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0, expandedPaths: ["C:\\Users"] },
+    });
+    await screen.findByRole("button", { name: /todo\.txt/i });
+    await renameWithF2(/Users/i, "People");
+    const projectsButton = await screen.findByRole("button", { name: /Projects/i });
+    fireEvent.click(projectsButton);
+    projectsButton.focus();
+    fireEvent.keyDown(projectsButton, { key: "ArrowRight" });
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("list_directory", expect.objectContaining({ path: "C:\\People\\Projects" }));
+    });
+
+    fireEvent.keyDown(projectsButton, { key: "z", ctrlKey: true });
+    expect(await screen.findByRole("button", { name: /Plan\.md/i }))
+      .toHaveAttribute("data-context-id", "C:\\Users\\Projects\\Plan.md");
+    // The listing that hung lands under the old path, which nothing shows.
+    await act(async () => listingGate.resolve());
+    await flushPromises();
+
+    expect(screen.getByRole("button", { name: /Plan\.md/i })).toHaveAttribute("data-context-id", "C:\\Users\\Projects\\Plan.md");
+    expect(screen.queryAllByText(/loading/i)).toHaveLength(0);
   });
 
   describe("operation queue", () => {

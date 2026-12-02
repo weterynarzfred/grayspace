@@ -1,4 +1,3 @@
-import { isSamePath } from "../../../utils/pathWatch";
 import { normalizeMoveHistoryItems } from "../hooks/filesystemEntryOperationUtils";
 
 const MAX_FILESYSTEM_HISTORY_ITEMS = 100;
@@ -45,8 +44,9 @@ export function pushMoveHistoryEntry(paneKey, { movedItems, removedFolders }, un
   }, undoAtStart);
 }
 
+// Compared exactly, so a case-only rename ('a.txt' -> 'A.txt') can be undone too.
 export function pushRenameHistoryEntry(paneKey, sourcePath, destinationPath) {
-  if (!sourcePath || !destinationPath || isSamePath(sourcePath, destinationPath)) return;
+  if (sourcePath === destinationPath) return;
   pushHistoryEntry(paneKey, {
     kind: "rename",
     items: [{ sourcePath, destinationPath }],

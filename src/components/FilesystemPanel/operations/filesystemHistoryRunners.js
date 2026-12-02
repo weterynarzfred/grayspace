@@ -9,15 +9,19 @@ import { getOperationOutcome, notifyOperationFailure, runMovePairs } from "./fil
 // immediate rename, which stays on top: undo replaces its own entry by identity, and redo puts
 // the redone entry below such renames.
 
-async function renameHistoryItems(items, reverse) {
+// Each rename done joins operation.renamedSteps, also when a later one fails, so the panes follow
+// the items to where they are.
+async function renameHistoryItems(operation, items, reverse) {
   for (const item of reverse ? items.toReversed() : items) {
-    const sourcePath = reverse ? item.destinationPath : item.sourcePath;
-    const destinationPath = reverse ? item.sourcePath : item.destinationPath;
+    const step = reverse
+      ? { sourcePath: item.destinationPath, destinationPath: item.sourcePath }
+      : { sourcePath: item.sourcePath, destinationPath: item.destinationPath };
     await invoke("rename_path", {
-      path: sourcePath,
-      newName: getPathName(destinationPath),
+      path: step.sourcePath,
+      newName: getPathName(step.destinationPath),
       allowAdjustment: false,
     });
+    operation.renamedSteps.push(step);
   }
 }
 
@@ -27,7 +31,7 @@ export async function runUndo(operation, pushNotification) {
 
   if (entry.kind === "rename") {
     try {
-      await renameHistoryItems(entry.items, true);
+      await renameHistoryItems(operation, entry.items, true);
     } catch (undoError) {
       notifyOperationFailure(pushNotification, "Undo failed", undoError, "Failed to undo rename.");
       return "failed";
@@ -75,7 +79,7 @@ export async function runRedo(operation, pushNotification) {
 
   if (entry.kind === "rename") {
     try {
-      await renameHistoryItems(entry.items, false);
+      await renameHistoryItems(operation, entry.items, false);
     } catch (redoError) {
       notifyOperationFailure(pushNotification, "Redo failed", redoError, "Failed to redo rename.");
       return "failed";

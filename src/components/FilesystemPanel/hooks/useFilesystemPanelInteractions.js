@@ -5,7 +5,7 @@ import useExternalFilesystemDrag from "./useExternalFilesystemDrag";
 import useExternalPathDrop from "../../hooks/useExternalPathDrop";
 import { uniqueNonEmptyPaths } from "../../../utils/pathSelection";
 import isEditableKeyboardTarget from "../../../utils/isEditableKeyboardTarget";
-import { getParentDirectoryPath, isSamePath } from "../../../utils/pathWatch";
+import { createPathRemapper, getParentDirectoryPath, isSamePath } from "../../../utils/pathWatch";
 import { getNavigationErrorMessage } from "./filesystemNavigationUtils";
 import {
   buildTreeData,
@@ -111,6 +111,9 @@ export default function useFilesystemPanelInteractions({
     selectedPaths.filter((path) => treeData.entryPathSet.has(path))
   ), [selectedPaths, treeData.entryPathSet]);
   const selectedPathSet = useMemo(() => new Set(selectedPaths), [selectedPaths]);
+  // For handlers that resume after an await and must not undo a selection made meanwhile.
+  const latestSelectedPathsRef = useRef(selectedPaths);
+  latestSelectedPathsRef.current = selectedPaths;
   const selectedEntryPathSet = useMemo(
     () => new Set(selectedEntryPaths),
     [selectedEntryPaths],
@@ -250,20 +253,23 @@ export default function useFilesystemPanelInteractions({
   ), [internalActiveDragPathSet, treeData.entries]);
   const activeDragEntry = activeDragEntries[0] ?? null;
 
+  // `options.remap` (createPathRemapper) moves the paths to where a rename just took them, after
+  // their kinds are read from the listing on hand, which doesn't show the rename yet.
   const emitTabSelectedFiles = useCallback((nextSelectedPaths, options = {}) => {
     if (!tabId) return;
+    const { remap = (path) => path } = options;
     const normalizedPaths = uniqueNonEmptyPaths(nextSelectedPaths);
     const selectedEntryKinds = {};
     normalizedPaths.forEach((path) => {
       const entry = treeData.entryByPath[path];
       if (!entry) return;
-      selectedEntryKinds[path] = entry.is_dir ? "folder" : "file";
+      selectedEntryKinds[remap(path)] = entry.is_dir ? "folder" : "file";
     });
     const previewOpenMode = options?.previewOpenMode === "pinned"
       ? "pinned"
       : "ephemeral";
     onTabSelectedFilesChange?.({
-      selectedPaths: normalizedPaths,
+      selectedPaths: normalizedPaths.map(remap),
       selectedEntryKinds,
       previewOpenMode,
     });
@@ -386,7 +392,14 @@ export default function useFilesystemPanelInteractions({
         });
       }
       onEntryPathRenamed?.(entryPath, renameResult.path);
-      emitTabSelectedFiles([renameResult.path]);
+      // The selection followed the item (renameEntry); the tab and its preview follow it too,
+      // unless the user selected something else meanwhile (a click that ended the rename), which
+      // told the tab itself. The latest selection may not show the rename yet, hence both remapped.
+      const remap = createPathRemapper([{ sourcePath: entryPath, destinationPath: renameResult.path }]);
+      const latestSelectedPaths = latestSelectedPathsRef.current;
+      const isSelectionUnchanged = latestSelectedPaths.length === selectedPaths.length
+        && latestSelectedPaths.every((path, index) => remap(path) === remap(selectedPaths[index]));
+      if (isSelectionUnchanged) emitTabSelectedFiles(selectedPaths, { remap });
     } catch (renameError) {
       pushNotification?.({
         title: "Rename failed",
@@ -402,6 +415,7 @@ export default function useFilesystemPanelInteractions({
     pushNotification,
     renameEntry,
     renamingPath,
+    selectedPaths,
     treeData.entryByPath,
   ]);
 

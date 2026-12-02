@@ -1,6 +1,8 @@
+// Only trailing separators are trimmed, not spaces: a name may end in one (made by another
+// program), and paths come from listings, which add none.
 export function getPathName(path) {
   if (typeof path !== "string") return "";
-  const trimmedPath = path.trim().replace(/[\\/]+$/, "");
+  const trimmedPath = path.replace(/[\\/]+$/, "");
   if (!trimmedPath) return "";
 
   const separatorIndex = Math.max(

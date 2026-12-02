@@ -66,6 +66,13 @@ describe("filesystemOperationHistory", () => {
     ]);
   });
 
+  it("records a case-only rename, which Windows treats as the same path, but not one that changed nothing", () => {
+    pushRenameHistoryEntry(LEFT_PANE, "C:\\Users\\a.txt", "C:\\Users\\A.txt");
+    pushRenameHistoryEntry(LEFT_PANE, "C:\\Users\\A.txt", "C:\\Users\\A.txt");
+
+    expect(getPaneHistory(LEFT_PANE).undo).toEqual([renameEntry("C:\\Users\\a.txt", "C:\\Users\\A.txt")]);
+  });
+
   it("replaces an entry by identity, leaving what landed on top of it in place", () => {
     const move = {
       kind: "move",

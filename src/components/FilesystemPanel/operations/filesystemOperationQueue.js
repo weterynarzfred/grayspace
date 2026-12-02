@@ -26,8 +26,9 @@ export function subscribeToFilesystemOperations(listener) {
   return () => changeListeners.delete(listener);
 }
 
-// Called with the operation record (tabId, removedPaths, changedFolders, ...) of every operation
-// that ran, also when it failed or was cancelled; not for one dropped from the queue before it ran.
+// Called with the operation record (tabId, removedPaths, changedFolders, renamedSteps, ...) of every
+// operation that ran, also when it failed or was cancelled; not for one dropped from the queue
+// before it ran.
 export function onFilesystemOperationFinished(listener) {
   finishListeners.add(listener);
   return () => finishListeners.delete(listener);
@@ -89,9 +90,13 @@ function createOperation(tabId, { label, paneKey, run, startsLater }) {
     cancelRequested: false,
     // Aborted on Cancel, which withdraws a conflict question the operation still waits on.
     abortController: new AbortController(),
+    // What it moved away or deleted; panes drop it from their selection.
     removedPaths: [],
     // The folders whose listing it changed; only panes showing one of them list it again.
     changedFolders: [],
+    // The renames it did, in order, as { sourcePath, destinationPath }; panes move their selection
+    // and opened folders along (createPathRemapper).
+    renamedSteps: [],
     finished: promise,
     settle: resolve,
   };

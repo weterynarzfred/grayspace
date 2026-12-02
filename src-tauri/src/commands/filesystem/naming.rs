@@ -1,6 +1,40 @@
 use std::fs;
 use std::path::Path;
 
+/// Device names Windows reserves in every folder. COM0 and LPT0 are on Microsoft's list, though
+/// Windows 10 accepts them.
+const RESERVED_NAMES: &[&str] = &[
+  "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+  "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+  "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+  "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
+];
+
+/// Why Windows would refuse `name` for a file or folder, or store it under another name (it drops
+/// a trailing dot or space). Device names stay reserved with an extension, as in 'con.txt'.
+pub(super) fn invalid_name_reason(name: &str) -> Option<String> {
+  if name.is_empty() {
+    return Some("The name cannot be empty.".to_string());
+  }
+  if name.chars().any(|character| character < ' ') {
+    return Some("The name cannot contain control characters.".to_string());
+  }
+  if let Some(character) = name.chars().find(|character| "<>:\"/\\|?*".contains(*character)) {
+    return Some(format!("The name cannot contain '{character}'."));
+  }
+  if name.ends_with(['.', ' ']) {
+    return Some("The name cannot end with a dot or a space.".to_string());
+  }
+  let device_name = name.split('.').next().unwrap_or_default().trim_end_matches(' ');
+  if RESERVED_NAMES.iter().any(|reserved| reserved.eq_ignore_ascii_case(device_name)) {
+    return Some(format!("'{device_name}' is reserved by Windows."));
+  }
+  if name.encode_utf16().count() > 255 {
+    return Some("The name cannot be longer than 255 characters.".to_string());
+  }
+  None
+}
+
 fn has_valid_extension_suffix(suffix: &str) -> bool {
   if suffix.is_empty() {
     return true;

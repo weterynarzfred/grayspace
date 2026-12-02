@@ -1,15 +1,19 @@
 use super::watcher::{
-  create_filesystem_watcher, drain_watchers_in_path_tree, drain_watchers_on_path, remap_path_prefix,
-  watch_state_key, ManagedFilesystemWatcher,
+  create_filesystem_watcher, remap_path_prefix, restart_watchers_on_path_with,
+  resume_watchers_with, retry_while_handles_close, suspend_watchers_where, watch_state_key,
+  ManagedFilesystemWatcher,
 };
 use super::listing::{build_directory_page, filter_entries, read_sorted_directory_entries, ListingSort};
+use super::naming::invalid_name_reason;
 use super::{
   create_folder, create_text_file, filesystem_get_properties, filesystem_resolve_workspace_folders,
   list_directory, parent_path, rename_path_core,
 };
+use notify::{RecursiveMode, Watcher};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn unique_test_root(prefix: &str) -> PathBuf {
@@ -296,6 +300,99 @@ fn rename_path_rejects_collisions_when_adjustment_is_disabled() {
 }
 
 #[test]
+fn invalid_name_reason_explains_the_names_windows_refuses_or_changes() {
+  const CONTROL: Option<&str> = Some("The name cannot contain control characters.");
+  const TRAILING: Option<&str> = Some("The name cannot end with a dot or a space.");
+  const TOO_LONG: Option<&str> = Some("The name cannot be longer than 255 characters.");
+  let (x255, x256) = ("x".repeat(255), "x".repeat(256));
+  // Counted in UTF-16 units: 255 'é' take 510 bytes, 128 emoji are 256 units.
+  let (accents255, emoji128) = ("\u{e9}".repeat(255), "\u{1F600}".repeat(128));
+  let cases = [
+    ("", Some("The name cannot be empty.")),
+    ("tab\there", CONTROL),
+    ("a\u{1}", CONTROL),
+    ("a<b", Some("The name cannot contain '<'.")),
+    ("a>b", Some("The name cannot contain '>'.")),
+    ("a:b", Some("The name cannot contain ':'.")),
+    ("a\"b", Some("The name cannot contain '\"'.")),
+    ("a/b", Some("The name cannot contain '/'.")),
+    ("a\\b", Some("The name cannot contain '\\'.")),
+    ("a|b", Some("The name cannot contain '|'.")),
+    ("a?b", Some("The name cannot contain '?'.")),
+    ("a*b", Some("The name cannot contain '*'.")),
+    ("foo.", TRAILING),
+    ("bar ", TRAILING),
+    ("CON", Some("'CON' is reserved by Windows.")),
+    ("con.txt", Some("'con' is reserved by Windows.")),
+    ("CON .txt", Some("'CON' is reserved by Windows.")),
+    ("nul.tar.gz", Some("'nul' is reserved by Windows.")),
+    ("COM0", Some("'COM0' is reserved by Windows.")),
+    ("COM\u{b9}.log", Some("'COM\u{b9}' is reserved by Windows.")),
+    ("LPT9", Some("'LPT9' is reserved by Windows.")),
+    ("conin$.log", Some("'conin$' is reserved by Windows.")),
+    (x256.as_str(), TOO_LONG),
+    (emoji128.as_str(), TOO_LONG),
+    (x255.as_str(), None),
+    (accents255.as_str(), None),
+    ("CLOCK$", None),
+    (" NUL.txt", None),
+    ("CONSOLE.txt", None),
+    (".gitignore", None),
+  ];
+
+  for (name, reason) in cases {
+    assert_eq!(invalid_name_reason(name).as_deref(), reason, "{name:?}");
+  }
+}
+
+#[test]
+fn rename_path_core_rejects_names_windows_would_refuse_or_change() {
+  let test_root = unique_test_root("grayspace_rename_invalid_name");
+  let source_file = test_root.join("notes.txt");
+
+  fs::create_dir_all(&test_root).expect("should create temp root");
+  fs::write(&source_file, "hello").expect("should create source file");
+
+  let rename_to = |name: &str| {
+    rename_path_core(&source_file.to_string_lossy(), name, None).map(|result| result.name)
+  };
+  let (trailing_dot, reserved) = (rename_to("foo."), rename_to("CON"));
+  let names: Vec<String> = fs::read_dir(&test_root)
+    .expect("should read temp root")
+    .map(|entry| entry.expect("should read entry").file_name().to_string_lossy().to_string())
+    .collect();
+
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert_eq!(trailing_dot, Err("The name cannot end with a dot or a space.".to_string()));
+  assert_eq!(reserved, Err("'CON' is reserved by Windows.".to_string()));
+  assert_eq!(names, ["notes.txt"], "the file should keep its name");
+}
+
+#[test]
+fn rename_path_core_changes_only_the_case_of_a_name() {
+  let test_root = unique_test_root("grayspace_rename_case_only");
+  fs::create_dir_all(test_root.join("Docs")).expect("should create folder");
+  fs::write(test_root.join("notes.txt"), "hello").expect("should create file");
+
+  // The item itself is no clash: F2 allows adjusting the name, undo and redo don't.
+  let file = rename_path_core(&test_root.join("notes.txt").to_string_lossy(), "Notes.txt", None)
+    .map(|result| (result.name, result.adjusted));
+  let folder = rename_path_core(&test_root.join("Docs").to_string_lossy(), "DOCS", Some(false))
+    .map(|result| (result.name, result.adjusted));
+  let mut names: Vec<String> = fs::read_dir(&test_root)
+    .expect("should read temp root")
+    .map(|entry| entry.expect("should read entry").file_name().to_string_lossy().to_string())
+    .collect();
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  names.sort();
+  assert_eq!(file, Ok(("Notes.txt".to_string(), false)));
+  assert_eq!(folder, Ok(("DOCS".to_string(), false)));
+  assert_eq!(names, ["DOCS", "Notes.txt"]);
+}
+
+#[test]
 fn create_text_file_creates_file_with_requested_name() {
   let test_root = unique_test_root("grayspace_create_text_file");
   fs::create_dir_all(&test_root).expect("should create temp root");
@@ -344,92 +441,190 @@ fn remap_path_prefix_updates_renamed_folder_and_descendants() {
   assert_eq!(remapped_outside, outside_path);
 }
 
-#[test]
-fn drain_watchers_in_path_tree_keeps_unrelated_watchers_active() {
-  let test_root = unique_test_root("grayspace_rename_watchers");
-  let source_dir = test_root.join("source");
-  let child_dir = source_dir.join("nested");
-  let outside_dir = test_root.join("outside");
-
-  fs::create_dir_all(&child_dir).expect("should create source child dir");
-  fs::create_dir_all(&outside_dir).expect("should create outside dir");
-
-  let source_canonical = fs::canonicalize(&source_dir).expect("source path should canonicalize");
-  let child_canonical = fs::canonicalize(&child_dir).expect("child path should canonicalize");
-  let outside_canonical = fs::canonicalize(&outside_dir).expect("outside path should canonicalize");
-
-  let mut watchers: HashMap<String, ManagedFilesystemWatcher> = HashMap::new();
-  let make_watcher = || {
-    create_filesystem_watcher(|_| {})
-      .expect("watcher should initialize for test")
-  };
-
-  watchers.insert(
-    watch_state_key("main", "root"),
+/// A registered watch on `folder` that holds the folder open, as filesystem_watch_start makes one.
+fn watching(watch_id: &str, folder: &Path) -> (String, ManagedFilesystemWatcher) {
+  let canonical_path = fs::canonicalize(folder).expect("folder should canonicalize");
+  let mut watcher = create_filesystem_watcher(|_| {}).expect("watcher should initialize for test");
+  watcher
+    .watch(&canonical_path, RecursiveMode::NonRecursive)
+    .expect("watcher should watch the folder");
+  (
+    watch_state_key("main", watch_id),
     ManagedFilesystemWatcher {
-      _watcher: make_watcher(),
-      canonical_path: source_canonical.clone(),
-      window_label: "main".to_string(),
-      watch_id: "root".to_string(),
+      watcher: Some(watcher),
+      canonical_path,
+      watch_id: watch_id.to_string(),
     },
-  );
-  watchers.insert(
-    watch_state_key("main", "child"),
-    ManagedFilesystemWatcher {
-      _watcher: make_watcher(),
-      canonical_path: child_canonical.clone(),
-      window_label: "main".to_string(),
-      watch_id: "child".to_string(),
-    },
-  );
-  watchers.insert(
-    watch_state_key("main", "outside"),
-    ManagedFilesystemWatcher {
-      _watcher: make_watcher(),
-      canonical_path: outside_canonical.clone(),
-      window_label: "main".to_string(),
-      watch_id: "outside".to_string(),
-    },
-  );
-
-  let suspended = drain_watchers_in_path_tree(&mut watchers, &source_canonical);
-  let suspended_ids: Vec<String> = suspended
-    .iter()
-    .map(|watcher| watcher.watch_id.clone())
-    .collect();
-
-  assert_eq!(suspended.len(), 2);
-  assert!(suspended_ids.contains(&"root".to_string()));
-  assert!(suspended_ids.contains(&"child".to_string()));
-  assert_eq!(watchers.len(), 1);
-  assert!(watchers
-    .get(&watch_state_key("main", "outside"))
-    .map(|watcher| watcher.watch_id.as_str())
-    == Some("outside"));
-
-  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+  )
 }
 
 #[test]
-fn drain_watchers_on_path_leaves_the_watchers_inside_that_folder() {
-  let folder = PathBuf::from("C:\\Users\\Photos");
-  let mut watchers: HashMap<String, ManagedFilesystemWatcher> = HashMap::new();
-  for (watch_id, canonical_path) in [("folder", folder.clone()), ("child", folder.join("Trips"))] {
-    watchers.insert(
-      watch_state_key("main", watch_id),
-      ManagedFilesystemWatcher {
-        _watcher: create_filesystem_watcher(|_| {}).expect("watcher should initialize for test"),
-        canonical_path,
-        window_label: "main".to_string(),
-        watch_id: watch_id.to_string(),
-      },
-    );
+fn suspend_watchers_where_closes_the_matching_handles_and_keeps_the_entries() {
+  let test_root = unique_test_root("grayspace_suspend_watchers");
+  let (source, outside) = (test_root.join("source"), test_root.join("outside"));
+  let nested = source.join("nested");
+  fs::create_dir_all(&nested).expect("should create nested folder");
+  fs::create_dir_all(&outside).expect("should create outside folder");
+  let source_canonical = fs::canonicalize(&source).expect("source should canonicalize");
+  let mut watchers = HashMap::from([
+    watching("source", &source),
+    watching("nested", &nested),
+    watching("outside", &outside),
+  ]);
+
+  let is_affected = |path: &Path| path.starts_with(&source_canonical);
+  let mut suspended_keys = suspend_watchers_where(&mut watchers, is_affected);
+  let suspended_again = suspend_watchers_where(&mut watchers, is_affected);
+  let still_watching = ["source", "nested", "outside"]
+    .map(|watch_id| watchers[&watch_state_key("main", watch_id)].watcher.is_some());
+  let registered_count = watchers.len();
+  drop(watchers);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  suspended_keys.sort();
+  assert_eq!(
+    suspended_keys,
+    [watch_state_key("main", "nested"), watch_state_key("main", "source")]
+  );
+  assert!(suspended_again.is_empty(), "the operation that suspended an entry resumes it");
+  assert_eq!(still_watching, [false, false, true]);
+  assert_eq!(registered_count, 3, "suspended entries should stay registered");
+}
+
+#[test]
+fn resume_watchers_with_watches_again_at_the_remapped_path() {
+  let test_root = unique_test_root("grayspace_resume_watchers");
+  let (old_folder, new_folder) = (test_root.join("old"), test_root.join("new"));
+  for folder in [old_folder.join("kept"), old_folder.join("gone"), new_folder.join("kept")] {
+    fs::create_dir_all(folder).expect("should create folder");
   }
+  let old_canonical = fs::canonicalize(&old_folder).expect("old folder should canonicalize");
+  let new_canonical = fs::canonicalize(&new_folder).expect("new folder should canonicalize");
+  let mut watchers = HashMap::from([
+    watching("folder", &old_folder),
+    watching("kept", &old_folder.join("kept")),
+    watching("gone", &old_folder.join("gone")),
+  ]);
 
-  let drained = drain_watchers_on_path(&mut watchers, &folder);
+  let suspended_keys =
+    suspend_watchers_where(&mut watchers, |path| path.starts_with(&old_canonical));
+  let mut resumed = resume_watchers_with(
+    &mut watchers,
+    &suspended_keys,
+    |path| remap_path_prefix(path, &old_canonical, &new_canonical),
+    |_| create_filesystem_watcher(|_| {}),
+  );
+  let mut watched: Vec<(String, bool, PathBuf)> = watchers
+    .into_values()
+    .map(|entry| (entry.watch_id, entry.watcher.is_some(), entry.canonical_path))
+    .collect();
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
 
-  let drained_ids: Vec<&str> = drained.iter().map(|watcher| watcher.watch_id.as_str()).collect();
-  assert_eq!(drained_ids, ["folder"]);
-  assert!(watchers.contains_key(&watch_state_key("main", "child")));
+  resumed.sort();
+  watched.sort();
+  assert_eq!(resumed, ["folder", "kept"]);
+  assert_eq!(
+    watched,
+    [
+      ("folder".to_string(), true, new_canonical.clone()),
+      ("kept".to_string(), true, new_canonical.join("kept")),
+    ],
+    "the watch whose new folder is missing should be removed"
+  );
+}
+
+#[test]
+fn resume_watchers_with_leaves_the_watches_stopped_or_started_again_meanwhile() {
+  let test_root = unique_test_root("grayspace_resume_stopped_watchers");
+  let (stopped, restarted) = (test_root.join("stopped"), test_root.join("restarted"));
+  fs::create_dir_all(&stopped).expect("should create folder");
+  fs::create_dir_all(&restarted).expect("should create folder");
+  let mut watchers =
+    HashMap::from([watching("stopped", &stopped), watching("restarted", &restarted)]);
+
+  let suspended_keys = suspend_watchers_where(&mut watchers, |_| true);
+  watchers.remove(&watch_state_key("main", "stopped"));
+  let (restarted_key, restarted_entry) = watching("restarted", &restarted);
+  watchers.insert(restarted_key, restarted_entry);
+  let resumed = resume_watchers_with(&mut watchers, &suspended_keys, Path::to_path_buf, |_| {
+    create_filesystem_watcher(|_| {})
+  });
+  let registered_keys: Vec<String> = watchers.keys().cloned().collect();
+  drop(watchers);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert!(resumed.is_empty(), "neither watch should be resumed");
+  assert_eq!(
+    registered_keys,
+    [watch_state_key("main", "restarted")],
+    "the stopped watch should stay stopped"
+  );
+}
+
+#[test]
+fn restart_watchers_on_path_with_restarts_the_watches_on_the_folder_but_not_inside_it() {
+  let test_root = unique_test_root("grayspace_restart_watchers");
+  let folder = test_root.join("Photos");
+  fs::create_dir_all(folder.join("Trips")).expect("should create folders");
+  let folder_canonical = fs::canonicalize(&folder).expect("folder should canonicalize");
+  let mut watchers =
+    HashMap::from([watching("folder", &folder), watching("child", &folder.join("Trips"))]);
+
+  let mut created_for = Vec::new();
+  let restarted = restart_watchers_on_path_with(&mut watchers, &folder_canonical, |watch_id| {
+    created_for.push(watch_id.to_string());
+    create_filesystem_watcher(|_| {})
+  });
+  let mut watched: Vec<(String, bool, PathBuf)> = watchers
+    .into_values()
+    .map(|entry| (entry.watch_id, entry.watcher.is_some(), entry.canonical_path))
+    .collect();
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  watched.sort();
+  assert_eq!(restarted, ["folder"]);
+  assert_eq!(created_for, ["folder"], "the watch inside the folder should be left as it was");
+  assert_eq!(
+    watched,
+    [
+      ("child".to_string(), true, folder_canonical.join("Trips")),
+      ("folder".to_string(), true, folder_canonical.clone()),
+    ]
+  );
+}
+
+#[test]
+fn rename_path_core_renames_a_folder_once_the_watch_on_its_subfolder_is_suspended() {
+  let test_root = unique_test_root("grayspace_rename_watched_folder");
+  let folder = test_root.join("A");
+  fs::create_dir_all(folder.join("B")).expect("should create folders");
+  let folder_canonical = fs::canonicalize(&folder).expect("folder should canonicalize");
+  let mut watchers = HashMap::from([watching("child", &folder.join("B"))]);
+
+  // A watch left open on A\B made this fail with "Access is denied. (os error 5)" every time.
+  suspend_watchers_where(&mut watchers, |path| path.starts_with(&folder_canonical));
+  let result = rename_path_core(&folder.to_string_lossy(), "C", None).map(|result| result.name);
+  let moved_with_folder = test_root.join("C").join("B").is_dir();
+  drop(watchers);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert_eq!(result, Ok("C".to_string()));
+  assert!(moved_with_folder, "the subfolder should move with its folder");
+}
+
+#[test]
+fn retry_while_handles_close_tries_once_more_only_while_a_handle_is_open() {
+  let run_failing_with = |codes: &[i32]| {
+    let mut attempts = 0;
+    let result = retry_while_handles_close(|| {
+      attempts += 1;
+      codes.get(attempts - 1).map_or(Ok(()), |&code| Err(io::Error::from_raw_os_error(code)))
+    });
+    (attempts, result.is_ok())
+  };
+
+  assert_eq!(run_failing_with(&[32]), (2, true), "a sharing violation should be tried again");
+  assert_eq!(run_failing_with(&[5, 5]), (2, false), "access denied should be tried again once");
+  assert_eq!(run_failing_with(&[2]), (1, false), "a missing file should not be tried again");
 }
 

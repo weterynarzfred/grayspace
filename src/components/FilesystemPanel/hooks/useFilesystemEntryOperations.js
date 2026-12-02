@@ -4,7 +4,7 @@ import {
   workspaceOpenFolderFromTab,
   workspaceOpenWorkspaceFolderFromTab,
 } from "../../../workspace/workspaceApi";
-import { getParentDirectoryPath, isSamePath } from "../../../utils/pathWatch";
+import { createPathRemapper, getParentDirectoryPath, isSamePath } from "../../../utils/pathWatch";
 import { pushRenameHistoryEntry } from "../operations/filesystemOperationHistory";
 import { getNavigationErrorMessage } from "./filesystemNavigationUtils";
 
@@ -20,6 +20,7 @@ export default function useFilesystemEntryOperations({
   paneKey,
   currentPath = "",
   clearSelection,
+  renameSelectionPaths,
   refreshEntriesForPath,
   navigateToPath,
   setError,
@@ -100,6 +101,7 @@ export default function useFilesystemEntryOperations({
     }
   }, [clearSelection, navigateToPath, resolveWorkspaceRootForPath, setError, tabId, tabWorkspaceRoot]);
 
+  // A failed rename only throws: the caller says why in a toast, and the listing stays on screen.
   const renameEntry = useCallback(async (sourcePath, nextName) => {
     const normalizedSourcePath = typeof sourcePath === "string" ? sourcePath.trim() : "";
     const normalizedNextName = typeof nextName === "string" ? nextName.trim() : "";
@@ -110,20 +112,20 @@ export default function useFilesystemEntryOperations({
 
     setError("");
 
-    try {
-      const renameResult = await invoke("rename_path", {
-        path: normalizedSourcePath,
-        newName: normalizedNextName,
-      });
-      pushRenameHistoryEntry(paneKey, normalizedSourcePath, renameResult.path);
+    const renameResult = await invoke("rename_path", {
+      path: normalizedSourcePath,
+      newName: normalizedNextName,
+    });
+    pushRenameHistoryEntry(paneKey, normalizedSourcePath, renameResult.path);
+    // The selection follows the item before the folder is listed again, which keeps only the
+    // selected paths it lists.
+    renameSelectionPaths(createPathRemapper([
+      { sourcePath: normalizedSourcePath, destinationPath: renameResult.path },
+    ]));
 
-      await refreshEntriesForPath(parentPath);
-      return renameResult;
-    } catch (renameError) {
-      setError(getNavigationErrorMessage(renameError, "Failed to rename item."));
-      throw renameError;
-    }
-  }, [paneKey, refreshEntriesForPath, setError]);
+    await refreshEntriesForPath(parentPath);
+    return renameResult;
+  }, [paneKey, refreshEntriesForPath, renameSelectionPaths, setError]);
 
   const createEntry = useCallback(async (
     command,

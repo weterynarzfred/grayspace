@@ -11,6 +11,7 @@ import {
 import {
   cancelFilesystemOperation,
   getTabOperations,
+  onFilesystemOperationFinished,
   resetFilesystemOperationQueue,
   startFilesystemOperationNow,
 } from "./filesystemOperationQueue";
@@ -63,6 +64,13 @@ function historyNames() {
   const { undo, redo } = getPaneHistory(PANE_KEY);
   const namesOf = (entries) => entries.map((entry) => entry.items.map((item) => getPathName(item.sourcePath)));
   return { undo: namesOf(undo), redo: namesOf(redo) };
+}
+
+// The renamedSteps of each operation that finishes from now on.
+function recordRenamedSteps() {
+  const renamedSteps = [];
+  onFilesystemOperationFinished((operation) => renamedSteps.push(operation.renamedSteps));
+  return renamedSteps;
 }
 
 function undo(pushNotification = undefined) {
@@ -282,6 +290,43 @@ describe("filesystemHistoryRunners", () => {
     ]);
     // So the pane shows no Cancel for it.
     expect(progressDuringRenames).toEqual([null, null, null]);
+  });
+
+  it("tells the panes which renames an undo and a redo did, so they follow the items", async () => {
+    pushRenameHistoryEntry(PANE_KEY, "C:\\Users\\Photos", "C:\\Users\\Pictures");
+    const renamedSteps = recordRenamedSteps();
+    mockBackend();
+
+    expect(await undo()).toBe("done");
+    expect(await redo()).toBe("done");
+
+    expect(renamedSteps).toEqual([
+      [{ sourcePath: "C:\\Users\\Pictures", destinationPath: "C:\\Users\\Photos" }],
+      [{ sourcePath: "C:\\Users\\Photos", destinationPath: "C:\\Users\\Pictures" }],
+    ]);
+  });
+
+  it("tells the panes which renames an undo did before one failed, in the order it did them", async () => {
+    // Several renames in one entry, which its shape allows.
+    getPaneHistory(PANE_KEY).undo = [{
+      kind: "rename",
+      items: [
+        { sourcePath: "C:\\Users\\a.txt", destinationPath: "C:\\Users\\b.txt" },
+        { sourcePath: "C:\\Users\\c.txt", destinationPath: "C:\\Users\\d.txt" },
+        { sourcePath: "C:\\Users\\e.txt", destinationPath: "C:\\Users\\f.txt" },
+      ],
+    }];
+    const renamedSteps = recordRenamedSteps();
+    mockBackend((command, payload) => {
+      if (command === "rename_path" && payload.path === "C:\\Users\\b.txt") throw lockedError(payload.path);
+    });
+
+    expect(await undo()).toBe("failed");
+
+    expect(renamedSteps).toEqual([[
+      { sourcePath: "C:\\Users\\f.txt", destinationPath: "C:\\Users\\e.txt" },
+      { sourcePath: "C:\\Users\\d.txt", destinationPath: "C:\\Users\\c.txt" },
+    ]]);
   });
 
   it.each([

@@ -33,9 +33,10 @@ pub use watcher::{
   FilesystemWatchState,
 };
 use naming::{
-  path_conflicts_with_existing, resolve_non_conflicting_create_name, resolve_non_conflicting_name,
+  invalid_name_reason, path_conflicts_with_existing, resolve_non_conflicting_create_name,
+  resolve_non_conflicting_name,
 };
-use watcher::{restore_suspended_watchers, suspend_watchers_for_path};
+use watcher::{remap_path_prefix, resume_watchers, retry_while_handles_close, suspend_watchers};
 
 #[derive(Serialize)]
 pub struct DriveInfo {
@@ -270,6 +271,9 @@ fn rename_path_core(
   if normalized_name == "." || normalized_name == ".." {
     return Err("The new name cannot be '.' or '..'.".to_string());
   }
+  if let Some(reason) = invalid_name_reason(normalized_name) {
+    return Err(reason);
+  }
 
   let source_path = PathBuf::from(normalized_path);
   if !source_path.exists() {
@@ -309,7 +313,8 @@ fn rename_path_core(
   let destination_path = parent_path.join(&resolved_name);
 
   if destination_path != source_path {
-    fs::rename(&source_path, &destination_path).map_err(|error| error.to_string())?;
+    retry_while_handles_close(|| fs::rename(&source_path, &destination_path))
+      .map_err(|error| error.to_string())?;
   }
 
   Ok(RenamePathResult {
@@ -339,7 +344,8 @@ pub fn rename_path(
   }
 
   let source_canonical_path = fs::canonicalize(&source_path).map_err(|error| error.to_string())?;
-  let suspended_watchers = suspend_watchers_for_path(&watch_state, &source_canonical_path)?;
+  let suspended_keys =
+    suspend_watchers(&watch_state, |watched| watched.starts_with(&source_canonical_path))?;
   let rename_result = rename_path_core(path, new_name, allow_adjustment);
 
   let destination_canonical_path = rename_result
@@ -348,12 +354,12 @@ pub fn rename_path(
     .and_then(|result| fs::canonicalize(&result.path).ok())
     .unwrap_or_else(|| source_canonical_path.clone());
 
-  restore_suspended_watchers(
+  resume_watchers(
     &watch_state,
-    &window.app_handle(),
-    &source_canonical_path,
-    &destination_canonical_path,
-    suspended_watchers,
+    window.app_handle(),
+    &suspended_keys,
+    |watched| remap_path_prefix(watched, &source_canonical_path, &destination_canonical_path),
+    false,
   );
 
   rename_result

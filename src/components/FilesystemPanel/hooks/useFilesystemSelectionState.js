@@ -42,6 +42,14 @@ export default function useFilesystemSelectionState({
     ));
   }, []);
 
+  // Follows renamed items, and what renamed folders hold, to their new paths. `remap` comes from
+  // createPathRemapper.
+  const renameSelectionPaths = useCallback((remap) => {
+    setSelectedPaths((previousSelection) => previousSelection.map(remap));
+    setSelectionAnchorPath((previousAnchorPath) => remap(previousAnchorPath));
+    setSelectionFocusPath((previousFocusPath) => remap(previousFocusPath));
+  }, []);
+
   const setSelectedPath = useCallback((path) => {
     const nextPath = typeof path === "string" ? path : "";
     if (!nextPath) {
@@ -96,6 +104,7 @@ export default function useFilesystemSelectionState({
     clearSelection,
     keepSelectionWhere,
     removeSelectionPaths,
+    renameSelectionPaths,
     setSelectedPath,
     selectEntry,
   };

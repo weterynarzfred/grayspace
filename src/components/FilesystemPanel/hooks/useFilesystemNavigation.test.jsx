@@ -5,6 +5,7 @@ import useFilesystemNavigation from "./useFilesystemNavigation";
 import { getPaneHistory, getPaneHistoryKey } from "../operations/filesystemOperationHistory";
 import {
   cancelFilesystemOperation,
+  enqueueFilesystemOperation,
   getTabOperations,
   hasFilesystemOperations,
 } from "../operations/filesystemOperationQueue";
@@ -2057,6 +2058,110 @@ describe("useFilesystemNavigation", () => {
     await waitFor(() => {
       expect(countSearchStarts()).toBe(2);
     });
+  });
+
+  // C:\Users holds the folder Photos, a.txt and b.txt; a rename on disk changes `usersEntries`.
+  function mockUsersWithPhotos() {
+    const usersEntries = [
+      { name: "Photos", path: "C:\\Users\\Photos", is_dir: true },
+      { name: "a.txt", path: "C:\\Users\\a.txt", is_dir: false },
+      { name: "b.txt", path: "C:\\Users\\b.txt", is_dir: false },
+    ];
+    invoke.mockImplementation(async (command, payload) => {
+      if (command === "list_drives") return [{ name: "C:", path: "C:\\" }];
+      if (command === "list_directory_page") {
+        const entries = payload?.path === "C:\\Users" ? usersEntries.map((entry) => ({ ...entry })) : [];
+        return { entries, hasMore: false, totalCount: entries.length };
+      }
+      if (command === "filesystem_watch_start" || command === "filesystem_watch_stop") return null;
+      throw new Error(`Unhandled invoke: ${command}`);
+    });
+    return usersEntries;
+  }
+
+  // An operation of the tab that did `renamedSteps` in C:\Users, as an undo or a redo of renames.
+  function runRenames(renamedSteps, renameOnDisk = () => {}) {
+    return enqueueFilesystemOperation(tabId, {
+      label: "Undoing",
+      paneKey: getPaneHistoryKey(tabId, PANE_ID),
+      run: async (operation) => {
+        renameOnDisk();
+        operation.renamedSteps = renamedSteps;
+        operation.changedFolders = ["C:\\Users"];
+        return "done";
+      },
+    });
+  }
+
+  // What a Shift+click on `path` selects: the range from the selection's anchor.
+  function selectRangeTo({ result }, path, entryPaths = undefined) {
+    let rangePaths;
+    act(() => {
+      rangePaths = result.current.selectEntry(path, { range: true, entryPaths });
+    });
+    return rangePaths;
+  }
+
+  it("moves the selection, its anchor and its focus along what an operation of the tab renamed, in each of its panes, before listing the folder again", async () => {
+    const usersEntries = mockUsersWithPhotos();
+    const persistedState = {
+      currentDrive: "C:\\",
+      currentPath: "C:\\Users",
+      // x.jpg, in the opened Photos, is selected last: the anchor and the focus.
+      selectedPaths: ["C:\\Users\\a.txt", "C:\\Users\\Photos", "C:\\Users\\Photos\\x.jpg"],
+    };
+    const panes = [renderNavigation(persistedState), renderNavigation(persistedState, { paneId: "pane-right" })];
+    const otherTabPane = renderNavigation(persistedState, { tabId: `${tabId}-other` });
+    await waitFor(() => {
+      [...panes, otherTabPane].forEach(({ result }) => expect(result.current.entries).toHaveLength(3));
+    });
+
+    await act(async () => {
+      await runRenames([{ sourcePath: "C:\\Users\\Photos", destinationPath: "C:\\Users\\Pictures" }], () => {
+        usersEntries[0] = { name: "Pictures", path: "C:\\Users\\Pictures", is_dir: true };
+      });
+    });
+    await waitFor(() => {
+      panes.forEach(({ result }) => expect(result.current.entries[0].path).toBe("C:\\Users\\Pictures"));
+    });
+
+    // Moved before C:\Users was listed again, which would have dropped Photos from the selection.
+    const treeOrder = ["C:\\Users\\Pictures", "C:\\Users\\Pictures\\x.jpg", "C:\\Users\\a.txt", "C:\\Users\\b.txt"];
+    panes.forEach((pane) => {
+      expect(pane.result.current.selectedPaths)
+        .toEqual(["C:\\Users\\a.txt", "C:\\Users\\Pictures", "C:\\Users\\Pictures\\x.jpg"]);
+      expect(pane.result.current.selectionFocusPath).toBe("C:\\Users\\Pictures\\x.jpg");
+      expect(selectRangeTo(pane, "C:\\Users\\b.txt", treeOrder)).toEqual(treeOrder.slice(1));
+    });
+    expect(otherTabPane.result.current.selectedPaths).toEqual(persistedState.selectedPaths);
+    expect(otherTabPane.result.current.selectionFocusPath).toBe("C:\\Users\\Photos\\x.jpg");
+  });
+
+  it("follows the items of a swap made through a temporary name, moving each one once", async () => {
+    mockUsersWithPhotos();
+    const pane = renderNavigation({
+      currentDrive: "C:\\",
+      currentPath: "C:\\Users",
+      selectedPaths: ["C:\\Users\\a.txt"],
+    });
+    await waitFor(() => {
+      expect(pane.result.current.entries).toHaveLength(3);
+    });
+
+    await act(async () => {
+      await runRenames([
+        { sourcePath: "C:\\Users\\a.txt", destinationPath: "C:\\Users\\~temp" },
+        { sourcePath: "C:\\Users\\b.txt", destinationPath: "C:\\Users\\a.txt" },
+        { sourcePath: "C:\\Users\\~temp", destinationPath: "C:\\Users\\b.txt" },
+      ]);
+    });
+    await flushPromises();
+
+    expect(pane.result.current.selectedPaths).toEqual(["C:\\Users\\b.txt"]);
+    expect(pane.result.current.selectionFocusPath).toBe("C:\\Users\\b.txt");
+    // From b.txt, the anchor, up to Photos.
+    expect(selectRangeTo(pane, "C:\\Users\\Photos"))
+      .toEqual(["C:\\Users\\Photos", "C:\\Users\\a.txt", "C:\\Users\\b.txt"]);
   });
 
   it("shows a Delete failed toast that leaves the focus alone, not an error in the status line", async () => {
