@@ -482,24 +482,46 @@ fn rename_path_core_renames_a_folder_named_only_a_no_break_space_and_not_its_par
 }
 
 #[test]
-fn create_folder_and_text_file_go_into_the_folder_whose_name_ends_in_a_dot_or_a_space() {
-  let test_root = unique_test_root("grayspace_create_in_trailing_dot_or_space");
+fn create_folder_and_text_file_put_the_item_where_the_folder_is_listed() {
+  let test_root = unique_test_root("grayspace_create_where_listed");
   fs::create_dir_all(test_root.join("Docs")).expect("should create folder");
+  fs::create_dir_all(test_root.join("app")).expect("should create folder");
   let verbatim_root = fs::canonicalize(&test_root).expect("root should canonicalize");
   fs::create_dir(verbatim_root.join("Docs.")).expect("should create folder");
   fs::create_dir(verbatim_root.join("Docs ")).expect("should create folder");
 
-  let folder = create_folder(&test_root.join("Docs.").to_string_lossy(), "New folder", None)
-    .map(|result| result.path);
-  let file = create_text_file(&test_root.join("Docs ").to_string_lossy(), "untitled.txt", None)
-    .map(|result| result.path);
-  let items = ["Docs", "Docs.", "Docs "].map(|name| items_in(&verbatim_root.join(name)));
+  // A listing reads 'Docs.' as its sibling 'Docs', so New does too, or the new item wouldn't show.
+  // 'app.' is 'app' typed with a stray dot.
+  let in_folder = |name: &str| test_root.join(name).to_string_lossy().to_string();
+  let created = [
+    create_folder(&in_folder("Docs."), "New folder", None),
+    create_text_file(&in_folder("Docs "), "untitled.txt", None),
+    create_folder(&in_folder("app."), "New folder", None),
+  ]
+  .map(|result| result.map(|result| result.path));
+  let listed = ["Docs.", "Docs ", "app."].map(|name| {
+    list_directory(&in_folder(name), None, None)
+      .expect("should list folder")
+      .into_iter()
+      .map(|entry| entry.path)
+      .collect::<Vec<_>>()
+  });
+  let items = ["Docs", "Docs.", "Docs ", "app"].map(|name| items_in(&verbatim_root.join(name)));
   fs::remove_dir_all(&verbatim_root).expect("should clean up temp root");
 
-  // Paths come back in the form sent, not the verbatim one.
-  assert_eq!(folder, Ok(test_root.join("Docs.").join("New folder").to_string_lossy().to_string()));
-  assert_eq!(file, Ok(test_root.join("Docs ").join("untitled.txt").to_string_lossy().to_string()));
-  assert_eq!(items, [vec![], vec!["New folder/"], vec!["untitled.txt="]]);
+  // Paths come back in the form sent, as the listing gives them.
+  let sent = |folder: &str, name: &str| test_root.join(folder).join(name).to_string_lossy().to_string();
+  assert_eq!(created, [
+    Ok(sent("Docs.", "New folder")),
+    Ok(sent("Docs ", "untitled.txt")),
+    Ok(sent("app.", "New folder")),
+  ]);
+  assert_eq!(listed, [
+    vec![sent("Docs.", "New folder")],
+    vec![sent("Docs ", "untitled.txt")],
+    vec![sent("app.", "New folder")],
+  ]);
+  assert_eq!(items, [vec!["New folder/"], vec![], vec!["untitled.txt="], vec!["New folder/"]]);
 }
 
 #[test]

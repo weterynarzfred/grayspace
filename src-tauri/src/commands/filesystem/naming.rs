@@ -39,8 +39,9 @@ pub(super) fn invalid_name_reason(name: &str) -> Option<String> {
 /// The verbatim form of `folder` (`\\?\C:\...`), in which paths can be longer than 260 characters
 /// and names joined to it keep a trailing dot or space. Windows drops a trailing space from the last
 /// name in a path it resolves, but not from a name followed by a separator, so one is added:
-/// 'Report \' stays 'Report '. A trailing dot still goes, from the folder's name and from those
-/// above it: 'v1.\' resolves to 'v1'.
+/// 'Report \' stays 'Report '. A name ending in a single dot still loses it, here and in the folders
+/// above: 'v1.\' resolves to 'v1' and 'v1 .\' to 'v1 ', while 'v1..\' stays. Listings read a folder
+/// the same way, since read_dir adds '\*'.
 pub(super) fn canonical_folder(folder: &Path) -> io::Result<PathBuf> {
   fs::canonicalize(folder.join(""))
 }

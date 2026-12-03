@@ -35,7 +35,7 @@ pub use watcher::{
   FilesystemWatchState,
 };
 use naming::{
-  invalid_name_reason, path_conflicts_with_existing, resolve_non_conflicting_create_name,
+  canonical_folder, invalid_name_reason, path_conflicts_with_existing, resolve_non_conflicting_create_name,
   resolve_non_conflicting_name, verbatim_path,
 };
 use watcher::{remap_path_prefix, resume_watchers, retry_while_handles_close, suspend_watchers};
@@ -110,8 +110,9 @@ fn create_path_core(
     return Err("The name cannot be '.' or '..'.".to_string());
   }
 
-  // The path as listed, untrimmed: a folder named 'Docs ' or 'Docs.' is not 'Docs'.
-  let parent_path = verbatim_path(Path::new(parent_dir))
+  // Read the way its listing reads it (read_dir adds '\*'), so the new item shows there: 'Docs ' keeps
+  // its space, while 'Docs.', and 'app.' typed for 'app', lose the dot.
+  let parent_path = canonical_folder(Path::new(parent_dir))
     .ok()
     .filter(|parent_path| parent_path.is_dir())
     .ok_or_else(|| "The parent path must be an existing folder.".to_string())?;
