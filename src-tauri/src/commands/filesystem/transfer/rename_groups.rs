@@ -1,4 +1,4 @@
-use super::super::naming::invalid_name_reason;
+use super::super::naming::{canonical_folder, invalid_name_reason};
 use super::super::watcher::{
   remap_path_prefix, resume_watchers, retry_while_handles_close, suspend_watchers, FilesystemWatchState,
 };
@@ -226,14 +226,6 @@ fn is_gone(error: &io::Error, path: &Path) -> bool {
   error.kind() == io::ErrorKind::NotFound
     && !matches!(error.raw_os_error(), Some(53 | 67))
     && path.ancestors().skip(1).any(|folder| fs::metadata(folder).is_ok())
-}
-
-/// The verbatim form of `folder` (`\\?\C:\...`), in which names keep a trailing dot or space and
-/// paths can be longer than 260 characters. Windows drops a trailing space from the last name in a
-/// path it resolves, but not from a name followed by a separator, so one is added: 'Report \' stays
-/// 'Report '.
-fn canonical_folder(folder: &Path) -> io::Result<PathBuf> {
-  fs::canonicalize(folder.join(""))
 }
 
 /// fs::rename replaces an item already at `to`; here one there, even a dangling link, makes the

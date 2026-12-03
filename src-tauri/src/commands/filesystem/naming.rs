@@ -1,5 +1,6 @@
 use std::fs;
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 
 /// Device names Windows reserves in every folder. COM0 and LPT0 are on Microsoft's list, though
 /// Windows 10 accepts them.
@@ -33,6 +34,26 @@ pub(super) fn invalid_name_reason(name: &str) -> Option<String> {
     return Some("The name cannot be longer than 255 characters.".to_string());
   }
   None
+}
+
+/// The verbatim form of `folder` (`\\?\C:\...`), in which paths can be longer than 260 characters
+/// and names joined to it keep a trailing dot or space. Windows drops a trailing space from the last
+/// name in a path it resolves, but not from a name followed by a separator, so one is added:
+/// 'Report \' stays 'Report '. A trailing dot still goes, from the folder's name and from those
+/// above it: 'v1.\' resolves to 'v1'.
+pub(super) fn canonical_folder(folder: &Path) -> io::Result<PathBuf> {
+  fs::canonicalize(folder.join(""))
+}
+
+/// The verbatim form of the item at `path`: its folder's, with its name joined as given. Resolved
+/// plainly, a name ending in a dot or a space loses them and leads to another item ('foo.' to
+/// 'foo'), or to none.
+pub(super) fn verbatim_path(path: &Path) -> io::Result<PathBuf> {
+  match (path.parent(), path.file_name()) {
+    (Some(folder), Some(name)) => Ok(canonical_folder(folder)?.join(name)),
+    // A drive or share root.
+    _ => fs::canonicalize(path),
+  }
 }
 
 fn has_valid_extension_suffix(suffix: &str) -> bool {

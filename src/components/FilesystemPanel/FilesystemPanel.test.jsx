@@ -3402,6 +3402,40 @@ describe("FilesystemPanel", () => {
     });
   });
 
+  it("creates a child in a selected folder whose name ends in a space, under its path as listed", async () => {
+    // A name other programs can make, which Windows lists as it is.
+    const spacedPath = "C:\\Report ";
+    const baseInvoke = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command, payload) => {
+      if (payload?.path === spacedPath) {
+        if (command === "list_directory") return [];
+        if (command === "list_directory_page") return { entries: [], hasMore: false, totalCount: 0 };
+      }
+      if (command === "create_folder" && payload.parentDir === spacedPath) {
+        return { path: `${spacedPath}\\New folder`, name: "New folder", requestedName: "New folder", adjusted: false };
+      }
+      const result = await baseInvoke(command, payload);
+      if (command !== "list_directory_page" || payload.path !== "C:\\") return result;
+      const spacedFolder = { name: "Report ", path: spacedPath, is_dir: true };
+      return { ...result, entries: [...result.entries, spacedFolder], totalCount: result.totalCount + 1 };
+    });
+    renderFilesystemPanel({
+      paneId: "pane-event-create-spaced",
+      filesystemState: { currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0 },
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: /Report/ }));
+    act(() => {
+      window.dispatchEvent(new CustomEvent(APP_COMMAND_EVENT, {
+        detail: { commandId: "filesystem.createFolder", context: { targetPaneId: "pane-event-create-spaced" } },
+      }));
+    });
+
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("create_folder", { parentDir: spacedPath, name: "New folder" });
+    });
+  });
+
   it("uses the first selected entry when creating with multi-selection", async () => {
     renderFilesystemPanel({
       paneId: "pane-event-create-multi",
@@ -5195,6 +5229,42 @@ describe("FilesystemPanel", () => {
     expect(screen.getByRole("button", { name: /notes\.txt/i })).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("button", { name: /draft\.md/i })).toBeInTheDocument();
     expect(screen.queryByText(reason)).not.toBeInTheDocument();
+  });
+
+  it("leaves a name that starts or ends in a space as it is when it is not edited, and renames it by its path as listed", async () => {
+    // Names other programs can make, which Windows lists as they are.
+    const spacedEntries = [
+      { name: "Report ", path: "C:\\Report ", is_dir: false },
+      { name: " leading.txt", path: "C:\\ leading.txt", is_dir: false },
+    ];
+    const baseInvoke = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command, payload) => {
+      if (command === "rename_path") {
+        return { path: `C:\\${payload.newName}`, name: payload.newName, requestedName: payload.newName, adjusted: false };
+      }
+      const result = await baseInvoke(command, payload);
+      if (command !== "list_directory_page" || payload.path !== "C:\\") return result;
+      return { ...result, entries: [...result.entries, ...spacedEntries], totalCount: result.totalCount + 2 };
+    });
+    renderFilesystemPanel({ filesystemState: { currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0 } });
+
+    for (const name of [/Report/, /leading\.txt/]) {
+      for (const leaveBox of [(input) => fireEvent.keyDown(input, { key: "Enter" }), fireEvent.blur]) {
+        const button = await screen.findByRole("button", { name });
+        fireEvent.click(button);
+        button.focus();
+        fireEvent.keyDown(button, { key: "F2" });
+        leaveBox(await screen.findByRole("textbox"));
+        await waitFor(() => {
+          expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+        });
+      }
+    }
+    expect(invoke).not.toHaveBeenCalledWith("rename_path", expect.anything());
+
+    await renameWithF2(/Report/, "Final");
+
+    expect(invoke).toHaveBeenCalledWith("rename_path", { path: "C:\\Report ", newName: "Final" });
   });
 
   it("keeps a renamed item selected under its new name once the folder is listed again, tells the tab of it, and ranges from it", async () => {

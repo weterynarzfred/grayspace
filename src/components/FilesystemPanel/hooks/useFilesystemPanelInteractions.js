@@ -373,8 +373,10 @@ export default function useFilesystemPanelInteractions({
       return;
     }
 
+    // Unchanged as typed, or once trimmed. Only the first catches a name that starts or ends in a
+    // space ('Report '): trimmed, it would look edited and lose the space.
     const normalizedName = nextName.trim();
-    if (!normalizedName || normalizedName === targetEntry.name) {
+    if (!normalizedName || nextName === targetEntry.name || normalizedName === targetEntry.name) {
       setRenamingPath("");
       return;
     }

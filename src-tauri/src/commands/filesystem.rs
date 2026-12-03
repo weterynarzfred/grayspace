@@ -36,7 +36,7 @@ pub use watcher::{
 };
 use naming::{
   invalid_name_reason, path_conflicts_with_existing, resolve_non_conflicting_create_name,
-  resolve_non_conflicting_name,
+  resolve_non_conflicting_name, verbatim_path,
 };
 use watcher::{remap_path_prefix, resume_watchers, retry_while_handles_close, suspend_watchers};
 
@@ -94,11 +94,10 @@ fn create_path_core(
   should_create_directory: bool,
   allow_adjustment: Option<bool>,
 ) -> Result<RenamePathResult, String> {
-  let normalized_parent_dir = parent_dir.trim();
   let normalized_name = name.trim();
   let should_allow_adjustment = allow_adjustment.unwrap_or(true);
 
-  if normalized_parent_dir.is_empty() {
+  if parent_dir.is_empty() {
     return Err("A parent directory path is required.".to_string());
   }
   if normalized_name.is_empty() {
@@ -111,10 +110,11 @@ fn create_path_core(
     return Err("The name cannot be '.' or '..'.".to_string());
   }
 
-  let parent_path = PathBuf::from(normalized_parent_dir);
-  if !parent_path.is_dir() {
-    return Err("The parent path must be an existing folder.".to_string());
-  }
+  // The path as listed, untrimmed: a folder named 'Docs ' or 'Docs.' is not 'Docs'.
+  let parent_path = verbatim_path(Path::new(parent_dir))
+    .ok()
+    .filter(|parent_path| parent_path.is_dir())
+    .ok_or_else(|| "The parent path must be an existing folder.".to_string())?;
 
   let resolved_name = if should_allow_adjustment {
     resolve_non_conflicting_create_name(&parent_path, normalized_name)
@@ -136,8 +136,9 @@ fn create_path_core(
     fs::write(&destination_path, "").map_err(|error| error.to_string())?;
   }
 
+  // In the form the frontend sent, not the verbatim one, so it matches the listed paths.
   Ok(RenamePathResult {
-    path: destination_path.to_string_lossy().to_string(),
+    path: Path::new(parent_dir).join(&resolved_name).to_string_lossy().to_string(),
     name: resolved_name.clone(),
     requested_name: normalized_name.to_string(),
     adjusted: resolved_name != normalized_name,
@@ -257,11 +258,10 @@ fn rename_path_core(
   new_name: &str,
   allow_adjustment: Option<bool>,
 ) -> Result<RenamePathResult, String> {
-  let normalized_path = path.trim();
   let normalized_name = new_name.trim();
   let should_allow_adjustment = allow_adjustment.unwrap_or(true);
 
-  if normalized_path.is_empty() {
+  if path.is_empty() {
     return Err("A path is required.".to_string());
   }
   if normalized_name.is_empty() {
@@ -277,10 +277,11 @@ fn rename_path_core(
     return Err(reason);
   }
 
-  let source_path = PathBuf::from(normalized_path);
-  if !source_path.exists() {
-    return Err("The source path does not exist.".to_string());
-  }
+  // The path as listed, untrimmed: 'foo.' and 'foo ' are not 'foo'.
+  let source_path = verbatim_path(Path::new(path))
+    .ok()
+    .filter(|source_path| source_path.exists())
+    .ok_or_else(|| "The source path does not exist.".to_string())?;
 
   let parent_path = source_path
     .parent()
@@ -291,9 +292,10 @@ fn rename_path_core(
     .file_name()
     .and_then(|file_name| file_name.to_str())
     .ok_or_else(|| "Failed to resolve source name.".to_string())?;
+  // Paths go back in the form the frontend sent, not the verbatim one, so they match the listed ones.
   if source_name == normalized_name {
     return Ok(RenamePathResult {
-      path: source_path.to_string_lossy().to_string(),
+      path: path.to_string(),
       name: source_name.to_string(),
       requested_name: normalized_name.to_string(),
       adjusted: false,
@@ -320,7 +322,7 @@ fn rename_path_core(
   }
 
   Ok(RenamePathResult {
-    path: destination_path.to_string_lossy().to_string(),
+    path: Path::new(path).with_file_name(&resolved_name).to_string_lossy().to_string(),
     name: resolved_name.clone(),
     requested_name: normalized_name.to_string(),
     adjusted: resolved_name != normalized_name,
@@ -335,16 +337,9 @@ pub fn rename_path(
   new_name: &str,
   allow_adjustment: Option<bool>,
 ) -> Result<RenamePathResult, String> {
-  let normalized_path = path.trim();
-  if normalized_path.is_empty() {
-    return Err("A path is required.".to_string());
-  }
-
-  let source_path = PathBuf::from(normalized_path);
-  if !source_path.exists() || !source_path.is_dir() {
+  let Some(source_path) = verbatim_path(Path::new(path)).ok().filter(|source_path| source_path.is_dir()) else {
     return rename_path_core(path, new_name, allow_adjustment);
-  }
-
+  };
   let source_canonical_path = fs::canonicalize(&source_path).map_err(|error| error.to_string())?;
   let suspended_keys =
     suspend_watchers(&watch_state, |watched| watched.starts_with(&source_canonical_path))?;

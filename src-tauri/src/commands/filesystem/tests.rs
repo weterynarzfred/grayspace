@@ -392,6 +392,116 @@ fn rename_path_core_changes_only_the_case_of_a_name() {
   assert_eq!(names, ["DOCS", "Notes.txt"]);
 }
 
+/// The items in `folder`, sorted: "name/" for a folder, "name=contents" for a file. Give it a
+/// verbatim path, so names ending in a dot or a space read back as they are.
+fn items_in(folder: &Path) -> Vec<String> {
+  let mut items: Vec<String> = fs::read_dir(folder)
+    .expect("should read folder")
+    .map(|entry| {
+      let entry = entry.expect("should read entry");
+      let name = entry.file_name().to_string_lossy().to_string();
+      if entry.file_type().expect("should read entry type").is_dir() {
+        format!("{name}/")
+      } else {
+        format!("{name}={}", fs::read_to_string(entry.path()).expect("should read file"))
+      }
+    })
+    .collect();
+  items.sort();
+  items
+}
+
+#[test]
+fn rename_path_core_renames_an_item_whose_name_ends_in_a_dot_or_a_space_and_not_the_one_without() {
+  let test_root = unique_test_root("grayspace_rename_trailing_dot_or_space");
+  fs::create_dir_all(&test_root).expect("should create temp root");
+  // Only a verbatim path makes a name that ends in a dot or a space.
+  let verbatim_root = fs::canonicalize(&test_root).expect("root should canonicalize");
+  for (name, contents) in [("foo", "plain"), ("foo.", "dot"), ("foo ", "space"), ("same.txt", "same")] {
+    fs::write(verbatim_root.join(name), contents).expect("should create file");
+  }
+
+  let rename_to = |name: &str, new_name: &str| {
+    rename_path_core(&test_root.join(name).to_string_lossy(), new_name, None).map(|result| result.path)
+  };
+  let renamed = [rename_to("foo.", "bar"), rename_to("foo ", "baz"), rename_to("same.txt", "same.txt")];
+  let items = items_in(&verbatim_root);
+  fs::remove_dir_all(&verbatim_root).expect("should clean up temp root");
+
+  // Paths come back in the form sent, not the verbatim one, also when the name stays.
+  let sent = |name: &str| -> Result<String, String> { Ok(test_root.join(name).to_string_lossy().to_string()) };
+  assert_eq!(renamed, [sent("bar"), sent("baz"), sent("same.txt")]);
+  assert_eq!(items, ["bar=dot", "baz=space", "foo=plain", "same.txt=same"]);
+}
+
+#[test]
+fn rename_path_core_drops_a_trailing_dot_or_space_unless_the_name_without_it_is_taken() {
+  let test_root = unique_test_root("grayspace_rename_drop_trailing");
+  fs::create_dir_all(&test_root).expect("should create temp root");
+  let verbatim_root = fs::canonicalize(&test_root).expect("root should canonicalize");
+  for name in ["foo.", "bar", "bar ", "baz", "baz."] {
+    fs::write(verbatim_root.join(name), name).expect("should create file");
+  }
+
+  let rename_to = |name: &str, new_name: &str, allow_adjustment: Option<bool>| {
+    rename_path_core(&test_root.join(name).to_string_lossy(), new_name, allow_adjustment)
+      .map(|result| (result.name, result.adjusted))
+  };
+  let renamed = [
+    rename_to("foo.", "foo", None),
+    rename_to("bar ", "bar", Some(false)),
+    rename_to("bar ", "bar", None),
+    rename_to("baz.", "baz", Some(false)),
+    rename_to("baz.", "baz", None),
+  ];
+  let items = items_in(&verbatim_root);
+  fs::remove_dir_all(&verbatim_root).expect("should clean up temp root");
+
+  assert_eq!(renamed, [
+    Ok(("foo".to_string(), false)),
+    Err("An item named 'bar' already exists in this folder.".to_string()),
+    Ok(("bar.001".to_string(), true)),
+    Err("An item named 'baz' already exists in this folder.".to_string()),
+    Ok(("baz.001".to_string(), true)),
+  ]);
+  assert_eq!(items, ["bar.001=bar ", "bar=bar", "baz.001=baz.", "baz=baz", "foo=foo."]);
+}
+
+#[test]
+fn rename_path_core_renames_a_folder_named_only_a_no_break_space_and_not_its_parent() {
+  let test_root = unique_test_root("grayspace_rename_no_break_space");
+  let parent = test_root.join("parent");
+  fs::create_dir_all(parent.join("\u{a0}")).expect("should create folders");
+
+  let renamed = rename_path_core(&parent.join("\u{a0}").to_string_lossy(), "x", None).map(|result| result.path);
+  let items = items_in(&parent);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert_eq!(renamed, Ok(parent.join("x").to_string_lossy().to_string()));
+  assert_eq!(items, ["x/"]);
+}
+
+#[test]
+fn create_folder_and_text_file_go_into_the_folder_whose_name_ends_in_a_dot_or_a_space() {
+  let test_root = unique_test_root("grayspace_create_in_trailing_dot_or_space");
+  fs::create_dir_all(test_root.join("Docs")).expect("should create folder");
+  let verbatim_root = fs::canonicalize(&test_root).expect("root should canonicalize");
+  fs::create_dir(verbatim_root.join("Docs.")).expect("should create folder");
+  fs::create_dir(verbatim_root.join("Docs ")).expect("should create folder");
+
+  let folder = create_folder(&test_root.join("Docs.").to_string_lossy(), "New folder", None)
+    .map(|result| result.path);
+  let file = create_text_file(&test_root.join("Docs ").to_string_lossy(), "untitled.txt", None)
+    .map(|result| result.path);
+  let items = ["Docs", "Docs.", "Docs "].map(|name| items_in(&verbatim_root.join(name)));
+  fs::remove_dir_all(&verbatim_root).expect("should clean up temp root");
+
+  // Paths come back in the form sent, not the verbatim one.
+  assert_eq!(folder, Ok(test_root.join("Docs.").join("New folder").to_string_lossy().to_string()));
+  assert_eq!(file, Ok(test_root.join("Docs ").join("untitled.txt").to_string_lossy().to_string()));
+  assert_eq!(items, [vec![], vec!["New folder/"], vec!["untitled.txt="]]);
+}
+
 #[test]
 fn create_text_file_creates_file_with_requested_name() {
   let test_root = unique_test_root("grayspace_create_text_file");

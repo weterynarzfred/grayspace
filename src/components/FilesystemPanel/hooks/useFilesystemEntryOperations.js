@@ -102,49 +102,47 @@ export default function useFilesystemEntryOperations({
   }, [clearSelection, navigateToPath, resolveWorkspaceRootForPath, setError, tabId, tabWorkspaceRoot]);
 
   // A failed rename only throws: the caller says why in a toast, and the listing stays on screen.
+  // The path is used as listed, untrimmed: an item named 'Report ' is not 'Report'.
   const renameEntry = useCallback(async (sourcePath, nextName) => {
-    const normalizedSourcePath = typeof sourcePath === "string" ? sourcePath.trim() : "";
     const normalizedNextName = typeof nextName === "string" ? nextName.trim() : "";
-    if (!normalizedSourcePath || !normalizedNextName) return null;
+    if (!sourcePath || !normalizedNextName) return null;
 
-    const parentPath = getParentDirectoryPath(normalizedSourcePath);
+    const parentPath = getParentDirectoryPath(sourcePath);
     if (!parentPath) return null;
 
     setError("");
 
     const renameResult = await invoke("rename_path", {
-      path: normalizedSourcePath,
+      path: sourcePath,
       newName: normalizedNextName,
     });
-    pushRenameHistoryEntry(paneKey, normalizedSourcePath, renameResult.path);
+    pushRenameHistoryEntry(paneKey, sourcePath, renameResult.path);
     // The selection follows the item before the folder is listed again, which keeps only the
     // selected paths it lists.
-    renameSelectionPaths(createPathRemapper([
-      { sourcePath: normalizedSourcePath, destinationPath: renameResult.path },
-    ]));
+    renameSelectionPaths(createPathRemapper([{ sourcePath, destinationPath: renameResult.path }]));
 
     await refreshEntriesForPath(parentPath);
     return renameResult;
   }, [paneKey, refreshEntriesForPath, renameSelectionPaths, setError]);
 
+  // The folder is used as listed, untrimmed: one named 'Docs ' is not 'Docs'.
   const createEntry = useCallback(async (
     command,
     parentDir,
     defaultName,
     createErrorMessage,
   ) => {
-    const normalizedParentDir = typeof parentDir === "string" ? parentDir.trim() : "";
     const normalizedName = typeof defaultName === "string" ? defaultName.trim() : "";
-    if (!normalizedParentDir || !normalizedName) return null;
+    if (!parentDir || !normalizedName) return null;
 
     setError("");
 
     try {
       const createResult = await invoke(command, {
-        parentDir: normalizedParentDir,
+        parentDir,
         name: normalizedName,
       });
-      await refreshEntriesForPath(normalizedParentDir);
+      await refreshEntriesForPath(parentDir);
       return createResult;
     } catch (createError) {
       setError(getNavigationErrorMessage(createError, createErrorMessage));

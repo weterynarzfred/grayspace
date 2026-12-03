@@ -1006,9 +1006,15 @@ describe("useFilesystemNavigation", () => {
     expect(result.current.error).toBe("");
   });
 
-  it("supports undo and redo for rename operations", async () => {
+  it.each([
+    ["todo.txt", "renamed.txt"],
+    // Sent as listed: trimmed, the path would lead to another item, or to none.
+    ["Report ", "Final"],
+  ])("supports undo and redo for rename operations (%j to %j)", async (oldName, newName) => {
+    const oldPath = `C:\\Users\\${oldName}`;
+    const newPath = `C:\\Users\\${newName}`;
     const directoryState = {
-      "C:\\Users": [{ name: "todo.txt", path: "C:\\Users\\todo.txt", is_dir: false }],
+      "C:\\Users": [{ name: oldName, path: oldPath, is_dir: false }],
     };
     const renameOnDisk = (sourcePath, newName) => {
       const parentPath = sourcePath.slice(0, sourcePath.lastIndexOf("\\"));
@@ -1074,15 +1080,16 @@ describe("useFilesystemNavigation", () => {
     });
 
     await waitFor(() => {
-      expect(result.current.entries.map((entry) => entry.path)).toEqual(["C:\\Users\\todo.txt"]);
+      expect(result.current.entries.map((entry) => entry.path)).toEqual([oldPath]);
     });
 
     await act(async () => {
-      await result.current.renameEntry("C:\\Users\\todo.txt", "renamed.txt");
+      await result.current.renameEntry(oldPath, newName);
     });
 
+    expect(invoke).toHaveBeenCalledWith("rename_path", { path: oldPath, newName });
     await waitFor(() => {
-      expect(result.current.entries.map((entry) => entry.path)).toEqual(["C:\\Users\\renamed.txt"]);
+      expect(result.current.entries.map((entry) => entry.path)).toEqual([newPath]);
     });
 
     await act(async () => {
@@ -1090,10 +1097,10 @@ describe("useFilesystemNavigation", () => {
     });
 
     await waitFor(() => {
-      expect(result.current.entries.map((entry) => entry.path)).toEqual(["C:\\Users\\todo.txt"]);
+      expect(result.current.entries.map((entry) => entry.path)).toEqual([oldPath]);
     });
     expect(invoke).toHaveBeenCalledWith("rename_groups", {
-      groups: [[{ path: "C:\\Users\\renamed.txt", newName: "todo.txt" }]],
+      groups: [[{ path: newPath, newName: oldName }]],
       jobId: null,
       replay: true,
     });
@@ -1103,10 +1110,10 @@ describe("useFilesystemNavigation", () => {
     });
 
     await waitFor(() => {
-      expect(result.current.entries.map((entry) => entry.path)).toEqual(["C:\\Users\\renamed.txt"]);
+      expect(result.current.entries.map((entry) => entry.path)).toEqual([newPath]);
     });
     expect(invoke).toHaveBeenCalledWith("rename_groups", {
-      groups: [[{ path: "C:\\Users\\todo.txt", newName: "renamed.txt" }]],
+      groups: [[{ path: oldPath, newName }]],
       jobId: null,
       replay: true,
     });
