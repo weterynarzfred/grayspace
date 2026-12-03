@@ -15,6 +15,7 @@ import PanelsDndLayer from "../PanelsDndLayer";
 import { APP_COMMAND_EVENT } from "../../commands/commandEvents";
 import { COMMAND_IDS, getCommandsForTrigger, isCommandShortcutMatch } from "../../commands/commandRegistry";
 import executeCommand from "../../commands/executeCommand";
+import resolveContextMenuTarget from "../../context/resolveContextMenuTarget";
 import { flushPromises, runInAct, runInAsyncAct } from "../../test/utils/actCallbacks";
 import { advanceTimersBy } from "../../test/utils/timers";
 import { getNameError } from "../../utils/windowsNames";
@@ -7836,12 +7837,34 @@ describe("FilesystemPanel", () => {
       }
     });
 
-    it("treats clicks and right-clicks between an opened folder's tiles as the pane's empty space", async () => {
-      renderFoldableGrid({ expandedPaths: ["C:\\Users"] });
+    // Inside the pane's own menu boundary, as WorkspacePanelLayout renders every pane.
+    function renderFoldableGridInPane(filesystemState) {
+      render(
+        <PanelsDndLayer>
+          <div
+            data-contextmenu-boundary="panel"
+            data-context-kind="panel"
+            data-context-id="pane-foldable"
+            data-context-panel-type="Filesystem"
+          >
+            <FilesystemPanel
+              tabId="tab-foldable"
+              paneId="pane-foldable"
+              filesystemState={{ currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0, viewType: "foldable-grid", ...filesystemState }}
+            />
+          </div>
+        </PanelsDndLayer>,
+      );
+    }
+
+    it("treats clicks between an opened folder's tiles as the pane's empty space, and right-clicks there as the pane's for that folder", async () => {
+      renderFoldableGridInPane({ expandedPaths: ["C:\\Users"] });
       const todoTile = await screen.findByRole("button", { name: "todo.txt" });
       const usersRun = getTileRun(todoTile);
-      // No menu boundary of its own: a right-click there opens the current folder's menu.
-      expect(usersRun).not.toHaveAttribute("data-contextmenu-boundary");
+      const rootRun = getTileRun(screen.getByRole("button", { name: "notes.txt" }));
+      // The pane's menu, for Users; at the top level the pane's own, for the current folder.
+      expect(resolveContextMenuTarget(usersRun)).toMatchObject({ kind: "panel", panelType: "Filesystem", path: "C:\\Users" });
+      expect(resolveContextMenuTarget(rootRun)).toMatchObject({ kind: "panel", panelType: "Filesystem", path: "" });
 
       fireEvent.click(todoTile);
       fireEvent.click(usersRun);
@@ -7850,6 +7873,78 @@ describe("FilesystemPanel", () => {
       fireEvent.click(todoTile);
       fireEvent.contextMenu(usersRun);
       expect(getShownSelection()).toEqual([]);
+    });
+
+    // The context App gives the menu of a right-click on `element` (App.handleContextMenu).
+    function getMenuContextAsApp(element) {
+      const target = resolveContextMenuTarget(element);
+      return {
+        source: "context-menu",
+        activePaneId: "pane-foldable",
+        activePanelType: "Filesystem",
+        isFilesystemBrowsing: true,
+        targetType: target.kind,
+        targetPath: target.path,
+        targetScope: target.scope,
+        targetPaneId: target.paneId,
+        targetPanelType: target.panelType,
+        selectedPaths: [],
+        pointerX: 12,
+        pointerY: 34,
+      };
+    }
+
+    it("pastes, opens the Windows menu and creates in the opened folder whose empty space is right-clicked, renaming the new tile there", async () => {
+      const baseInvoke = invoke.getMockImplementation();
+      invoke.mockImplementation(async (command, payload) => (
+        command === "filesystem_show_shell_menu" ? null : baseInvoke(command, payload)
+      ));
+      renderFoldableGridInPane({ expandedPaths: ["C:\\Users"] });
+      const usersRun = getTileRun(await screen.findByRole("button", { name: "todo.txt" }));
+      fireEvent.click(screen.getByRole("button", { name: "notes.txt" }));
+      dispatchFilesystemCommand("filesystem.copy", "pane-foldable");
+      fireEvent.contextMenu(usersRun);
+      const menuContext = getMenuContextAsApp(usersRun);
+      // The pane's menu: View and Sort By still act on the whole pane.
+      expect(getCommandsForTrigger("context-menu", menuContext).map((command) => command.id)).toEqual([
+        COMMAND_IDS.FILESYSTEM_PASTE,
+        COMMAND_IDS.FILESYSTEM_CREATE_TEXT_FILE,
+        COMMAND_IDS.FILESYSTEM_CREATE_FOLDER,
+        COMMAND_IDS.FILESYSTEM_VIEW,
+        COMMAND_IDS.FILESYSTEM_SORT,
+        COMMAND_IDS.FILESYSTEM_SHOW_SHELL_MENU,
+      ]);
+
+      await act(async () => {
+        executeCommand(COMMAND_IDS.FILESYSTEM_PASTE, { context: menuContext });
+      });
+      await waitFor(() => {
+        expect(invoke).toHaveBeenCalledWith("import_paths", expect.objectContaining({
+          paths: ["C:\\notes.txt"],
+          destinationDir: "C:\\Users",
+        }));
+      });
+
+      act(() => {
+        executeCommand(COMMAND_IDS.FILESYSTEM_SHOW_SHELL_MENU, { context: menuContext });
+      });
+      expect(invoke).toHaveBeenCalledWith("filesystem_show_shell_menu", {
+        target: { kind: "background", folder: "C:\\Users" },
+        x: 12,
+        y: 34,
+        extended: false,
+      });
+
+      act(() => {
+        executeCommand(COMMAND_IDS.FILESYSTEM_CREATE_TEXT_FILE, { context: menuContext });
+      });
+      const renameInput = await screen.findByRole("textbox");
+      expect(invoke).toHaveBeenCalledWith("create_text_file", { parentDir: "C:\\Users", name: "untitled.txt" });
+      expect(renameInput).toHaveValue("untitled.txt");
+      // A tile of Users' block: below its row, above Temp's.
+      expect(getTileRun(renameInput)).toHaveAttribute("data-drop-destination-path", "C:\\Users");
+      expect(isBefore(screen.getByRole("button", { name: /^Users/ }), renameInput)).toBe(true);
+      expect(isBefore(renameInput, screen.getByRole("button", { name: /^Temp/ }))).toBe(true);
     });
 
     it("bulk renames tiles of an opened folder and of the top level together, numbered in reading order", async () => {

@@ -92,7 +92,7 @@ npm run tauri_dev
     * opening a folder (expander click, or `Arrow Right` on its row) shows its subfolders as rows and its files as tiles right under its row, one level in; opened folders are shared with the folder tree and details views
     * `Arrow Up/Down` go to the tile in the same column on the line above / below (a folder row counts as the first column; loops once the whole folder is loaded)
     * `Arrow Right/Left` open / close the folder row you're on; otherwise they step to the next / previous item in reading order and stop at the first / last one; with `Shift` they only extend the range
-    * drops on a tile, or in the empty space between an opened folder's tiles, go into that folder (also drops from Explorer); in the top level's empty space they go into the current folder; clicks and right-clicks in empty space act on the current folder
+    * drops on a tile, or in the empty space between an opened folder's tiles, go into that folder (also drops from Explorer), and so do New, Paste and "Show More Options" (also `Shift+Right-click`) after a right-click in that space; in the top level's empty space all of them act on the current folder; View and Sort By always act on the whole pane; a click in any empty space clears the selection
   * sort by name / date modified / size / type from details column headers, command palette or context menu ("Sort By"); same key again reverses the order; remembered with the view type
   * the palette and context menu mark the current view type and hidden-files setting with `✓`, and the current sort key with its direction (`▴` / `▾`)
   * mouse: middle-click folder, breadcrumb or drive, or `Ctrl+DoubleClick` folder, opens it in a new tab
@@ -197,7 +197,7 @@ npm run tauri_dev
 * [x] grid / foldable grid views
   * [x] persist view type and thumbnail size per workspace, and per folder outside workspaces
   * [x] column-aware arrow keys in grid view
-  * [ ] New / Paste from the menu of an opened folder's empty space in the foldable grid go into that folder (now the current folder, while drops there go into the opened one)
+  * [x] New / Paste from the menu of an opened folder's empty space in the foldable grid go into that folder
 * [x] details view (date modified, type, size columns)
   * [ ] resizable / configurable columns
 * [x] sorting (name / date modified / size / type, natural order, folders first)

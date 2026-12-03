@@ -493,8 +493,11 @@ function FilesystemPanel({
       };
     }
 
+    // A panel target names a folder only for the empty space of one opened in the foldable grid,
+    // which is listed again once the item is in it, so the rename finds the item there.
     if (commandContext?.targetType === "panel") {
-      return { parentDir: currentPath };
+      const folderPath = commandContext.targetPath;
+      return folderPath ? { parentDir: folderPath, expandFolderPath: folderPath } : { parentDir: currentPath };
     }
 
     return {};

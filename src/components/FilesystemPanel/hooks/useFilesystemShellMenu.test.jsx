@@ -17,6 +17,9 @@ describe("resolveShellMenuTarget", () => {
   it("uses the folder background for the panel and the selection for entries", () => {
     expect(resolveShellMenuTarget({ targetType: "panel" }, [], "C:\\photos"))
       .toEqual({ kind: "background", folder: "C:\\photos" });
+    // The empty space of a folder opened in the foldable grid.
+    expect(resolveShellMenuTarget({ targetType: "panel", targetPath: "C:\\photos\\2024" }, [], "C:\\photos"))
+      .toEqual({ kind: "background", folder: "C:\\photos\\2024" });
     expect(resolveShellMenuTarget(entryContext, ["C:\\photos\\a.jpg", "C:\\Photos\\b.jpg"], "C:\\photos"))
       .toEqual({ kind: "items", paths: ["C:\\photos\\a.jpg", "C:\\Photos\\b.jpg"] });
     expect(resolveShellMenuTarget({ targetType: "folder", targetPath: "C:\\" }, ["C:\\", "D:\\"], ""))

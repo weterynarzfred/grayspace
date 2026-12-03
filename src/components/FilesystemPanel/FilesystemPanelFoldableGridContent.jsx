@@ -20,9 +20,10 @@ function FoldableRunLineDropTarget({ id, index, data }) {
 // that moves to another line keeps its element, and with it the focus or an open rename. Its
 // tiles, lines and drop targets take the sizes of its depth (`tileLayout`). A nested run is inset
 // like the rows of its depth and draws their indent guides. Its empty space takes drops (from the
-// app or from Explorer) into its folder, as the folder tree's rows of an opened folder do; clicks
-// there still count as the pane's empty space. Root runs leave drops to the pane: the current
-// folder.
+// app or from Explorer) into its folder, as the folder tree's rows of an opened folder do, and a
+// right-click there opens the pane's menu for that folder: New, Paste and the Windows menu act on
+// it. Clicks there still count as the pane's empty space. Root runs leave drops and the menu to the
+// pane: the current folder.
 function FoldableTileRun({ paneId, lines, tileLayout, drag, children }) {
   const { key, depth, parentPath, columnCount } = lines[0];
   const isNested = depth > 0;
@@ -47,6 +48,10 @@ function FoldableTileRun({ paneId, lines, tileLayout, drag, children }) {
         "--tile-line-height": `${tileLayout.lineHeightPx}px`,
       }}
       data-drop-destination-path={isNested ? parentPath : undefined}
+      data-contextmenu-boundary={isNested ? "panel" : undefined}
+      data-context-kind={isNested ? "panel" : undefined}
+      data-context-panel-type={isNested ? "Filesystem" : undefined}
+      data-context-path={isNested ? parentPath : undefined}
     >
       {isNested && lines.map((line, index) => (
         <FoldableRunLineDropTarget

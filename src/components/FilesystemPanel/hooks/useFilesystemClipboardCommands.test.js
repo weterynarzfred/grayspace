@@ -17,6 +17,13 @@ describe("resolvePasteDestination", () => {
       .toBe("C:\\work\\other");
   });
 
+  it("pastes into the opened folder whose empty space was right-clicked, else the pane's into the current folder", () => {
+    const paneMenu = { source: "context-menu", targetType: "panel", targetPanelType: "Filesystem" };
+    expect(resolvePasteDestination({ ...paneMenu, targetPath: "C:\\work\\docs" }, [], entryByPath, "C:\\work"))
+      .toBe("C:\\work\\docs");
+    expect(resolvePasteDestination(paneMenu, [], entryByPath, "C:\\work")).toBe("C:\\work");
+  });
+
   it("prefers a selected folder, then the selected file's folder, then the current folder", () => {
     expect(resolvePasteDestination({}, ["C:\\work\\notes.txt", "C:\\work\\docs"], entryByPath, "C:\\work"))
       .toBe("C:\\work\\docs");

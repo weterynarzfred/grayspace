@@ -5,7 +5,8 @@ import { getParentDirectoryPath, normalizePathForComparison } from "../../../uti
 // The Windows menu only takes items of one folder; a search selection can span several, then
 // only the right-clicked item is used.
 export function resolveShellMenuTarget(context, selectedPaths, currentPath) {
-  if (context.targetType === "panel") return { kind: "background", folder: currentPath };
+  // A panel target names a folder only for the empty space of one opened in the foldable grid.
+  if (context.targetType === "panel") return { kind: "background", folder: context.targetPath || currentPath };
   const folder = normalizePathForComparison(getParentDirectoryPath(context.targetPath));
   const isOneFolder = selectedPaths.every(path => (
     normalizePathForComparison(getParentDirectoryPath(path)) === folder

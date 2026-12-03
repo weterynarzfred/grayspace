@@ -12,12 +12,15 @@ import {
 import { uniqueNonEmptyPaths } from "../../../utils/pathSelection";
 import { getParentDirectoryPath, isSamePath } from "../../../utils/pathWatch";
 
-// Right-clicked folder, else the first selected folder, else the selected file's folder.
+// Right-clicked folder (a panel target names one for the empty space of a folder opened in the
+// foldable grid), else the first selected folder, else the selected file's folder.
 export function resolvePasteDestination(commandContext, selectedPaths, entryByPath, currentPath) {
   if (
     commandContext?.source === "context-menu"
-    && commandContext?.targetType === "folder"
-    && commandContext?.targetScope === "tree-entry"
+    && (
+      (commandContext?.targetType === "folder" && commandContext?.targetScope === "tree-entry")
+      || commandContext?.targetType === "panel"
+    )
     && commandContext?.targetPath
   ) {
     return commandContext.targetPath;
