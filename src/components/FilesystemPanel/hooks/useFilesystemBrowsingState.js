@@ -242,6 +242,9 @@ export default function useFilesystemBrowsingState({
       });
       if (currentPathRef.current !== normalizedPath || listedOptionsRef.current !== listingOptions) return;
       applyLoadedEntries(refreshedPage.entries, normalizedPath);
+      // The rows are this folder's own now, so an earlier error (a drive that wasn't ready, a watch
+      // that failed) no longer hides them, nor the item New just made.
+      setError("");
       setHasMoreEntries(refreshedPage.hasMore);
       setTotalEntriesCount(refreshedPage.totalCount);
     } catch (refreshError) {

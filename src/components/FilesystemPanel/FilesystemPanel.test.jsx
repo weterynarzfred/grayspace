@@ -5259,6 +5259,72 @@ describe("FilesystemPanel", () => {
     expect(screen.queryByText(reason)).not.toBeInTheDocument();
   });
 
+  it("shows the folder's rows and the rename box after New, when an earlier error hid the rows", async () => {
+    // A watch that failed stands for any error that hides a listed folder's rows.
+    const reason = "The folder can't be watched.";
+    const baseInvoke = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command, payload) => {
+      if (command === "filesystem_watch_start" && payload?.path === "C:\\") throw reason;
+      return baseInvoke(command, payload);
+    });
+    renderFilesystemPanel({
+      paneId: "pane-create-after-error",
+      filesystemState: { currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0 },
+    });
+    await screen.findByText(reason);
+    expect(screen.queryByRole("button", { name: /notes\.txt/i })).not.toBeInTheDocument();
+
+    dispatchFilesystemCommand("filesystem.createFolder", "pane-create-after-error");
+
+    expect(await screen.findByRole("textbox")).toHaveValue("New folder");
+    expect(screen.getByRole("button", { name: /notes\.txt/i })).toBeInTheDocument();
+    expect(screen.queryByText(reason)).not.toBeInTheDocument();
+  });
+
+  it("keeps the previous folder's rows hidden in a folder that failed to load, while New runs there and after it fails", async () => {
+    const listingReason = "Access is denied. (os error 5)";
+    const createReason = "The device is not ready. (os error 21)";
+    const createFolderGate = Promise.withResolvers();
+    const baseInvoke = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command, payload) => {
+      if (command === "list_directory_page" && payload?.path === "C:\\Temp") throw listingReason;
+      if (command === "create_folder") {
+        await createFolderGate.promise;
+        throw createReason;
+      }
+      return baseInvoke(command, payload);
+    });
+    renderFilesystemPanel({
+      paneId: "pane-create-in-failed-folder",
+      filesystemState: { currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0 },
+    });
+    fireEvent.doubleClick(await screen.findByRole("button", { name: /Temp/i }));
+    await screen.findByText(listingReason);
+
+    dispatchFilesystemCommand("filesystem.createFolder", "pane-create-in-failed-folder");
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("create_folder", { parentDir: "C:\\Temp", name: "New folder" });
+    });
+    // C:\'s rows are still behind the error.
+    expect(screen.queryByRole("button", { name: /notes\.txt/i })).not.toBeInTheDocument();
+
+    await act(async () => {
+      createFolderGate.resolve();
+    });
+    await waitFor(() => {
+      expect(pushNotificationMock).toHaveBeenCalledWith({
+        title: "Create folder failed",
+        message: createReason,
+        tone: "error",
+      });
+    });
+    await flushPromises();
+
+    expect(screen.queryByRole("button", { name: /notes\.txt/i })).not.toBeInTheDocument();
+    expect(screen.getByText(listingReason)).toBeInTheDocument();
+    expect(screen.queryByText(createReason)).not.toBeInTheDocument();
+  });
+
   it("leaves a name that starts or ends in a space as it is when it is not edited, and renames it by its path as listed", async () => {
     // Names other programs can make, which Windows lists as they are.
     const spacedEntries = [
