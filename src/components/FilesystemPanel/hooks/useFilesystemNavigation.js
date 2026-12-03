@@ -104,7 +104,6 @@ export default function useFilesystemNavigation(
     tabId,
     tabWorkspaceRoot,
     paneKey,
-    currentPath,
     clearSelection,
     renameSelectionPaths,
     refreshEntriesForPath,

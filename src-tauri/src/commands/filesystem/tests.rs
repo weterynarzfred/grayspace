@@ -435,7 +435,7 @@ fn rename_path_core_renames_an_item_whose_name_ends_in_a_dot_or_a_space_and_not_
 }
 
 #[test]
-fn rename_path_core_drops_a_trailing_dot_or_space_unless_the_name_without_it_is_taken() {
+fn rename_path_core_drops_a_trailing_dot_or_space_and_refuses_or_numbers_a_name_that_is_taken() {
   let test_root = unique_test_root("grayspace_rename_drop_trailing");
   fs::create_dir_all(&test_root).expect("should create temp root");
   let verbatim_root = fs::canonicalize(&test_root).expect("root should canonicalize");

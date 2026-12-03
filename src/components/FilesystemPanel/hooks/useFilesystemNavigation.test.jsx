@@ -1016,17 +1016,17 @@ describe("useFilesystemNavigation", () => {
     const directoryState = {
       "C:\\Users": [{ name: oldName, path: oldPath, is_dir: false }],
     };
-    const renameOnDisk = (sourcePath, newName) => {
+    const renameOnDisk = (sourcePath, name) => {
       const parentPath = sourcePath.slice(0, sourcePath.lastIndexOf("\\"));
       const sourceEntries = directoryState[parentPath] ?? [];
       if (!sourceEntries.some((entry) => entry.path === sourcePath)) throw new Error("Source entry not found.");
-      if (sourceEntries.some((entry) => entry.path !== sourcePath && entry.name === newName)) {
+      if (sourceEntries.some((entry) => entry.path !== sourcePath && entry.name === name)) {
         throw new Error("Target already exists.");
       }
-      const destinationPath = `${parentPath}\\${newName}`;
+      const destinationPath = `${parentPath}\\${name}`;
       directoryState[parentPath] = sourceEntries.map((entry) => (
         entry.path === sourcePath
-          ? { ...entry, name: newName, path: destinationPath }
+          ? { ...entry, name, path: destinationPath }
           : entry
       ));
       return destinationPath;

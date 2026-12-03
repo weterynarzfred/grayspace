@@ -18,7 +18,6 @@ export default function useFilesystemEntryOperations({
   tabId = "",
   tabWorkspaceRoot = "",
   paneKey,
-  currentPath = "",
   clearSelection,
   renameSelectionPaths,
   refreshEntriesForPath,
@@ -103,44 +102,32 @@ export default function useFilesystemEntryOperations({
 
   // A failed rename only throws: the caller says why in a toast, and the listing stays on screen.
   // The path is used as listed, untrimmed: an item named 'Report ' is not 'Report'.
-  const renameEntry = useCallback(async (sourcePath, nextName) => {
-    const normalizedNextName = typeof nextName === "string" ? nextName.trim() : "";
-    if (!sourcePath || !normalizedNextName) return null;
-
-    const parentPath = getParentDirectoryPath(sourcePath);
-    if (!parentPath) return null;
-
-    const renameResult = await invoke("rename_path", {
-      path: sourcePath,
-      newName: normalizedNextName,
-    });
+  const renameEntry = useCallback(async (sourcePath, newName) => {
+    const renameResult = await invoke("rename_path", { path: sourcePath, newName });
     pushRenameHistoryEntry(paneKey, sourcePath, renameResult.path);
     // The selection follows the item before the folder is listed again, which keeps only the
     // selected paths it lists.
     renameSelectionPaths(createPathRemapper([{ sourcePath, destinationPath: renameResult.path }]));
 
-    await refreshEntriesForPath(parentPath);
+    await refreshEntriesForPath(getParentDirectoryPath(sourcePath));
     return renameResult;
   }, [paneKey, refreshEntriesForPath, renameSelectionPaths]);
 
   // Like a rename, a failed create only throws: the caller says why in a toast, and the listing
   // stays on screen. The folder is used as listed, untrimmed: one named 'Docs ' is not 'Docs'.
-  const createEntry = useCallback(async (command, parentDir, defaultName) => {
-    const normalizedName = typeof defaultName === "string" ? defaultName.trim() : "";
-    if (!parentDir || !normalizedName) return null;
-
-    const createResult = await invoke(command, { parentDir, name: normalizedName });
+  const createEntry = useCallback(async (command, parentDir, name) => {
+    const createResult = await invoke(command, { parentDir, name });
     await refreshEntriesForPath(parentDir);
     return createResult;
   }, [refreshEntriesForPath]);
 
-  const createTextFile = useCallback(async (parentDir = currentPath) => (
+  const createTextFile = useCallback(async (parentDir) => (
     createEntry("create_text_file", parentDir, DEFAULT_NEW_TEXT_FILE_NAME)
-  ), [createEntry, currentPath]);
+  ), [createEntry]);
 
-  const createFolder = useCallback(async (parentDir = currentPath) => (
+  const createFolder = useCallback(async (parentDir) => (
     createEntry("create_folder", parentDir, DEFAULT_NEW_FOLDER_NAME)
-  ), [createEntry, currentPath]);
+  ), [createEntry]);
 
   return {
     openEntry,
