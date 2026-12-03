@@ -5231,6 +5231,33 @@ describe("FilesystemPanel", () => {
     expect(screen.queryByText(reason)).not.toBeInTheDocument();
   });
 
+  it.each([
+    ["filesystem.createFolder", "create_folder", "Create folder failed"],
+    ["filesystem.createTextFile", "create_text_file", "Create file failed"],
+  ])("keeps the listing on screen when the backend refuses %s, and says why in a toast", async (commandId, command, title) => {
+    const reason = "Access is denied. (os error 5)";
+    const baseInvoke = invoke.getMockImplementation();
+    invoke.mockImplementation(async (calledCommand, payload) => {
+      if (calledCommand === command) throw reason;
+      return baseInvoke(calledCommand, payload);
+    });
+    renderFilesystemPanel({
+      paneId: "pane-create-refused",
+      filesystemState: { currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0 },
+    });
+    await screen.findByRole("button", { name: /notes\.txt/i });
+
+    dispatchFilesystemCommand(commandId, "pane-create-refused");
+    await waitFor(() => {
+      expect(pushNotificationMock).toHaveBeenCalledWith({ title, message: reason, tone: "error" });
+    });
+    // The listing would blank in the render after the toast.
+    await flushPromises();
+
+    expect(screen.getByRole("button", { name: /notes\.txt/i })).toBeInTheDocument();
+    expect(screen.queryByText(reason)).not.toBeInTheDocument();
+  });
+
   it("leaves a name that starts or ends in a space as it is when it is not edited, and renames it by its path as listed", async () => {
     // Names other programs can make, which Windows lists as they are.
     const spacedEntries = [

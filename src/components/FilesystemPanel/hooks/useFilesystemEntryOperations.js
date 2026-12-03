@@ -110,8 +110,6 @@ export default function useFilesystemEntryOperations({
     const parentPath = getParentDirectoryPath(sourcePath);
     if (!parentPath) return null;
 
-    setError("");
-
     const renameResult = await invoke("rename_path", {
       path: sourcePath,
       newName: normalizedNextName,
@@ -123,49 +121,25 @@ export default function useFilesystemEntryOperations({
 
     await refreshEntriesForPath(parentPath);
     return renameResult;
-  }, [paneKey, refreshEntriesForPath, renameSelectionPaths, setError]);
+  }, [paneKey, refreshEntriesForPath, renameSelectionPaths]);
 
-  // The folder is used as listed, untrimmed: one named 'Docs ' is not 'Docs'.
-  const createEntry = useCallback(async (
-    command,
-    parentDir,
-    defaultName,
-    createErrorMessage,
-  ) => {
+  // Like a rename, a failed create only throws: the caller says why in a toast, and the listing
+  // stays on screen. The folder is used as listed, untrimmed: one named 'Docs ' is not 'Docs'.
+  const createEntry = useCallback(async (command, parentDir, defaultName) => {
     const normalizedName = typeof defaultName === "string" ? defaultName.trim() : "";
     if (!parentDir || !normalizedName) return null;
 
-    setError("");
-
-    try {
-      const createResult = await invoke(command, {
-        parentDir,
-        name: normalizedName,
-      });
-      await refreshEntriesForPath(parentDir);
-      return createResult;
-    } catch (createError) {
-      setError(getNavigationErrorMessage(createError, createErrorMessage));
-      throw createError;
-    }
-  }, [refreshEntriesForPath, setError]);
+    const createResult = await invoke(command, { parentDir, name: normalizedName });
+    await refreshEntriesForPath(parentDir);
+    return createResult;
+  }, [refreshEntriesForPath]);
 
   const createTextFile = useCallback(async (parentDir = currentPath) => (
-    createEntry(
-      "create_text_file",
-      parentDir,
-      DEFAULT_NEW_TEXT_FILE_NAME,
-      "Failed to create text file.",
-    )
+    createEntry("create_text_file", parentDir, DEFAULT_NEW_TEXT_FILE_NAME)
   ), [createEntry, currentPath]);
 
   const createFolder = useCallback(async (parentDir = currentPath) => (
-    createEntry(
-      "create_folder",
-      parentDir,
-      DEFAULT_NEW_FOLDER_NAME,
-      "Failed to create folder.",
-    )
+    createEntry("create_folder", parentDir, DEFAULT_NEW_FOLDER_NAME)
   ), [createEntry, currentPath]);
 
   return {
