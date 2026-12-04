@@ -109,6 +109,7 @@ export default function useFilesystemNavigation(
     refreshEntriesForPath,
     navigateToPath,
     setError,
+    pushNotification,
   });
   const {
     moveEntries,

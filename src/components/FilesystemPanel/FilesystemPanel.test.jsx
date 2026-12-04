@@ -1082,6 +1082,30 @@ describe("FilesystemPanel", () => {
     expect(invoke).toHaveBeenCalledWith("open_path", { path: "C:\\notes.txt" });
   });
 
+  it("keeps the listing on screen when a file can't be opened, and says why in a toast", async () => {
+    const reason = "Windows could not open 'C:\\notes.txt': The system cannot find the file specified.";
+    const baseInvoke = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command, payload) => {
+      if (command === "open_path") throw reason;
+      return baseInvoke(command, payload);
+    });
+    renderFilesystemPanel({ filesystemState: { currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0 } });
+
+    fireEvent.doubleClick(await screen.findByRole("button", { name: /notes\.txt/i }));
+
+    await waitFor(() => {
+      expect(pushNotificationMock).toHaveBeenCalledWith({
+        title: "Open failed",
+        message: reason,
+        tone: "error",
+        takeFocus: false,
+      });
+    });
+    expect(screen.getByRole("button", { name: /notes\.txt/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /draft\.md/i })).toBeInTheDocument();
+    expect(screen.queryByText(reason)).not.toBeInTheDocument();
+  });
+
   it("opens workspace folders in a new tab when tabId is present", async () => {
     renderFilesystemPanel({ tabId: "tab-1" });
 

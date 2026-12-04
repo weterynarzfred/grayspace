@@ -23,6 +23,7 @@ export default function useFilesystemEntryOperations({
   refreshEntriesForPath,
   navigateToPath,
   setError,
+  pushNotification = undefined,
 }) {
   const resolveWorkspaceRootForPath = useCallback(async (
     entryPath,
@@ -93,12 +94,19 @@ export default function useFilesystemEntryOperations({
       return;
     }
 
+    // A file that can't be opened leaves the folder's rows as they are, so a toast says why. It leaves
+    // the focus alone: from an offline share it comes long after the click, and a rename box commits on blur.
     try {
       await invoke("open_path", { path: entry.path });
     } catch (openError) {
-      setError(getNavigationErrorMessage(openError, "Failed to open file."));
+      pushNotification?.({
+        title: "Open failed",
+        message: getNavigationErrorMessage(openError, "Failed to open file."),
+        tone: "error",
+        takeFocus: false,
+      });
     }
-  }, [clearSelection, navigateToPath, resolveWorkspaceRootForPath, setError, tabId, tabWorkspaceRoot]);
+  }, [clearSelection, navigateToPath, pushNotification, resolveWorkspaceRootForPath, setError, tabId, tabWorkspaceRoot]);
 
   // A failed rename only throws: the caller says why in a toast, and the listing stays on screen.
   // The path is used as listed, untrimmed: an item named 'Report ' is not 'Report'.

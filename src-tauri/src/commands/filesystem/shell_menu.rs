@@ -60,16 +60,17 @@ pub async fn filesystem_show_shell_menu(
 
 #[cfg(windows)]
 mod platform {
+  use super::super::pidl::Pidl;
   use super::{ShellMenuTarget, HOST_VERBS};
   use tauri::Window;
-  use windows::core::{Interface, HSTRING, PCSTR, PCWSTR, PSTR};
+  use windows::core::{Interface, PCSTR, PCWSTR, PSTR};
   use windows::Win32::Foundation::{ERROR_CANCELLED, HWND, LPARAM, LRESULT, POINT, WPARAM};
   use windows::Win32::System::Com::IBindCtx;
   use windows::Win32::UI::Shell::Common::ITEMIDLIST;
   use windows::Win32::UI::Shell::{
-    DefSubclassProc, ILFindLastID, ILFree, IContextMenu, IContextMenu3, IShellFolder, RemoveWindowSubclass,
-    SHBindToObject, SHBindToParent, SHParseDisplayName, SetWindowSubclass, CMF_CANRENAME, CMF_EXTENDEDVERBS,
-    CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, GCS_VERBW,
+    DefSubclassProc, ILFindLastID, IContextMenu, IContextMenu3, IShellFolder, RemoveWindowSubclass, SHBindToObject,
+    SHBindToParent, SetWindowSubclass, CMF_CANRENAME, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE,
+    CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, GCS_VERBW,
   };
   use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, TrackPopupMenuEx, HMENU, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON,
@@ -81,23 +82,6 @@ mod platform {
   // Not exported by windows-rs.
   const CMIC_MASK_UNICODE: u32 = 0x4000;
   const SUBCLASS_ID: usize = 0x6773_6d6e;
-
-  struct Pidl(*mut ITEMIDLIST);
-
-  impl Pidl {
-    fn parse(path: &str) -> Result<Self, String> {
-      let mut pidl = std::ptr::null_mut();
-      unsafe { SHParseDisplayName(&HSTRING::from(path), None::<&IBindCtx>, &mut pidl, 0, None) }
-        .map_err(|error| format!("Windows could not open '{path}': {}", error.message()))?;
-      Ok(Self(pidl))
-    }
-  }
-
-  impl Drop for Pidl {
-    fn drop(&mut self) {
-      unsafe { ILFree(Some(self.0 as *const _)) };
-    }
-  }
 
   fn items_menu(hwnd: HWND, paths: &[String]) -> Result<IContextMenu, String> {
     let pidls = paths.iter().map(|path| Pidl::parse(path)).collect::<Result<Vec<_>, _>>()?;

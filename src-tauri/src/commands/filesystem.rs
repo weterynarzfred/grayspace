@@ -2,7 +2,6 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{Manager, State};
 
@@ -10,6 +9,9 @@ mod clipboard;
 mod external_dnd;
 mod listing;
 mod naming;
+mod open;
+#[cfg(windows)]
+mod pidl;
 mod search;
 mod shell_menu;
 mod transfer;
@@ -20,6 +22,7 @@ pub use external_dnd::{keyboard_modifier_state, start_external_drag};
 pub use listing::{
   list_directory, list_directory_page, list_folder_names, FilesystemDirectoryListingState,
 };
+pub use open::open_path;
 pub use search::{
   filesystem_existing_paths, filesystem_search_cancel, filesystem_search_start,
   handle_search_window_destroyed,
@@ -219,39 +222,6 @@ pub fn parent_path(path: &str) -> Option<String> {
   Path::new(path)
     .parent()
     .map(|parent| parent.to_string_lossy().to_string())
-}
-
-#[tauri::command]
-pub fn open_path(path: &str) -> Result<(), String> {
-  #[cfg(target_os = "windows")]
-  {
-    Command::new("cmd")
-      .args(["/C", "start", "", path])
-      .spawn()
-      .map_err(|error| error.to_string())?;
-    return Ok(());
-  }
-
-  #[cfg(target_os = "macos")]
-  {
-    Command::new("open")
-      .arg(path)
-      .spawn()
-      .map_err(|error| error.to_string())?;
-    return Ok(());
-  }
-
-  #[cfg(all(unix, not(target_os = "macos")))]
-  {
-    Command::new("xdg-open")
-      .arg(path)
-      .spawn()
-      .map_err(|error| error.to_string())?;
-    return Ok(());
-  }
-
-  #[allow(unreachable_code)]
-  Err("Opening paths is not supported on this platform.".to_string())
 }
 
 fn rename_path_core(
