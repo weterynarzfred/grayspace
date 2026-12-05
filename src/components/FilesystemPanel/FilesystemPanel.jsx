@@ -504,6 +504,7 @@ function FilesystemPanel({
   }, [currentPath]);
   const { navigateWithExitConfirm, openFolderPath } = useWorkspaceExitNavigation({
     tabId,
+    currentPath,
     isPrimaryFilesystemPane,
     tabWorkspaceRoot,
     openConfirm,
@@ -517,7 +518,12 @@ function FilesystemPanel({
     if (!normalizedParentPath) return [];
 
     try {
-      const entries = await invoke("list_directory", { path: normalizedParentPath });
+      // Read like the typed path itself, against the folder on screen, so a suggestion opens what it lists.
+      const resolvedParentPath = await invoke("filesystem_resolve_typed_path", {
+        path: normalizedParentPath,
+        base: currentPath,
+      });
+      const entries = await invoke("list_directory", { path: resolvedParentPath });
       if (!Array.isArray(entries)) return [];
       return entries
         .filter((entry) => entry?.is_dir === true && typeof entry?.path === "string")
@@ -527,7 +533,7 @@ function FilesystemPanel({
     } catch {
       return [];
     }
-  }, [showHiddenFiles]);
+  }, [currentPath, showHiddenFiles]);
   const requestBreadcrumbInputFocus = useCallback(() => {
     setBreadcrumbFocusRequestKey((current) => current + 1);
   }, []);

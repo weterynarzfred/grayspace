@@ -5,7 +5,7 @@ use tauri::Manager;
 use commands::filesystem::{
   create_folder, create_text_file,
   delete_paths, filesystem_get_properties, filesystem_watch_start, filesystem_watch_stop,
-  filesystem_clipboard_get, filesystem_clipboard_set,
+  filesystem_clipboard_get, filesystem_clipboard_set, filesystem_resolve_typed_path,
   filesystem_existing_paths, filesystem_resolve_workspace_folders, filesystem_search_cancel,
   filesystem_search_start, filesystem_show_shell_menu, filesystem_transfer_cancel, filesystem_transfer_conflicts,
   handle_filesystem_window_destroyed, handle_search_window_destroyed, import_paths,
@@ -88,6 +88,7 @@ pub fn run() {
       filesystem_search_cancel,
       filesystem_existing_paths,
       filesystem_resolve_workspace_folders,
+      filesystem_resolve_typed_path,
       filesystem_get_properties,
       parent_path,
       open_path,

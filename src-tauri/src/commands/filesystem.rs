@@ -15,6 +15,7 @@ mod pidl;
 mod search;
 mod shell_menu;
 mod transfer;
+mod typed_path;
 mod watcher;
 
 pub use clipboard::{filesystem_clipboard_get, filesystem_clipboard_set};
@@ -33,6 +34,7 @@ pub use transfer::{
   delete_paths, filesystem_transfer_cancel, filesystem_transfer_conflicts, import_paths, move_path,
   recreate_folders, remove_empty_folders, rename_groups, FilesystemTransferState,
 };
+pub use typed_path::filesystem_resolve_typed_path;
 pub use watcher::{
   filesystem_watch_start, filesystem_watch_stop, handle_filesystem_window_destroyed,
   FilesystemWatchState,

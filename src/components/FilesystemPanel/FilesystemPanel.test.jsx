@@ -284,6 +284,9 @@ describe("FilesystemPanel", () => {
         return path.win32.dirname(payload?.path ?? "");
       }
 
+      if (command === "filesystem_resolve_typed_path")
+        return payload.path;
+
       if (command === "open_path")
         return null;
 
@@ -583,6 +586,138 @@ describe("FilesystemPanel", () => {
     });
   });
 
+  it("opens the folder a typed path names, read relative to the folder on screen", async () => {
+    const handleOpenFolderInCurrentTab = vi.fn().mockResolvedValue(undefined);
+    const baseInvoke = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command, payload) => (
+      command === "filesystem_resolve_typed_path" ? "C:\\Users\\alice" : baseInvoke(command, payload)
+    ));
+    renderFilesystemPanel({
+      tabId: "tab-breadcrumb-relative",
+      onOpenFolderInCurrentTab: handleOpenFolderInCurrentTab,
+      filesystemState: { currentDrive: "C:\\", currentPath: "C:\\Users", scrollTop: 0 },
+    });
+
+    fireEvent.click(await screen.findByRole("navigation", { name: "Current path" }));
+    const pathInput = await screen.findByRole("textbox", { name: "Current folder path" });
+    fireEvent.change(pathInput, { target: { value: "./alice" } });
+    fireEvent.submit(pathInput.closest("form"));
+
+    await waitFor(() => {
+      expect(handleOpenFolderInCurrentTab).toHaveBeenCalledWith("tab-breadcrumb-relative", "C:\\Users\\alice");
+    });
+    expect(invoke).toHaveBeenCalledWith("filesystem_resolve_typed_path", { path: "./alice", base: "C:\\Users" });
+  });
+
+  it("suggests folders for a relative path from the folder on screen", async () => {
+    const baseInvoke = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command, payload) => (
+      command === "filesystem_resolve_typed_path" && payload.path === "." && payload.base === "C:\\Users"
+        ? "C:\\Users"
+        : baseInvoke(command, payload)
+    ));
+    renderFilesystemPanel({ filesystemState: { currentDrive: "C:\\", currentPath: "C:\\Users", scrollTop: 0 } });
+
+    fireEvent.click(await screen.findByRole("navigation", { name: "Current path" }));
+    const pathInput = await screen.findByRole("textbox", { name: "Current folder path" });
+    act(() => pathInput.focus());
+    fireEvent.change(pathInput, { target: { value: "./Pro" } });
+
+    expect(await screen.findByRole("button", { name: /C:\\Users\\Projects/i })).toBeInTheDocument();
+  });
+
+  it("drops suggestions still being listed once the pane moves", async () => {
+    let finishResolvingRoot;
+    const baseInvoke = invoke.getMockImplementation();
+    invoke.mockImplementation((command, payload) => {
+      if (command !== "filesystem_resolve_typed_path") return baseInvoke(command, payload);
+      // The folder the suggestions for './Temp' come from is slow to answer.
+      if (payload.path === "." && payload.base === "C:\\") {
+        return new Promise((resolve) => {
+          finishResolvingRoot = () => resolve("C:\\");
+        });
+      }
+      return Promise.resolve(path.win32.resolve(payload.base, payload.path));
+    });
+    renderFilesystemPanel({ filesystemState: { currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0 } });
+
+    await submitTypedPath("./Temp");
+    await screen.findByRole("button", { name: "Temp" });
+    finishResolvingRoot();
+    await flushPromises();
+    fireEvent.click(screen.getByRole("navigation", { name: "Current path" }));
+    const pathInput = await screen.findByRole("textbox", { name: "Current folder path" });
+    act(() => pathInput.focus());
+    fireEvent.change(pathInput, { target: { value: "./" } });
+
+    // Listed again from C:\Temp instead of shown from the listing of C:\.
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("filesystem_resolve_typed_path", { path: ".", base: "C:\\Temp" });
+    });
+    await flushPromises();
+    expect(screen.queryByRole("button", { name: /C:\\Users/i })).not.toBeInTheDocument();
+  });
+
+  // Resolving the share waits for the returned function, as a slow network drive would.
+  function mockSlowShareResolve() {
+    let finishResolving;
+    const baseInvoke = invoke.getMockImplementation();
+    invoke.mockImplementation((command, payload) => (
+      command === "filesystem_resolve_typed_path" && payload.path === "\\\\nas\\share"
+        ? new Promise((resolve) => {
+          finishResolving = () => resolve(payload.path);
+        })
+        : baseInvoke(command, payload)
+    ));
+    return async () => {
+      finishResolving();
+      await flushPromises();
+    };
+  }
+
+  async function submitTypedPath(typedPath) {
+    fireEvent.click(await screen.findByRole("navigation", { name: "Current path" }));
+    const pathInput = await screen.findByRole("textbox", { name: "Current folder path" });
+    fireEvent.change(pathInput, { target: { value: typedPath } });
+    fireEvent.submit(pathInput.closest("form"));
+  }
+
+  it("drops a typed path still resolving once another is typed", async () => {
+    const finishResolvingShare = mockSlowShareResolve();
+    const handleOpenFolderInCurrentTab = vi.fn().mockResolvedValue(undefined);
+    renderFilesystemPanel({
+      tabId: "tab-breadcrumb-retyped",
+      onOpenFolderInCurrentTab: handleOpenFolderInCurrentTab,
+      filesystemState: { currentDrive: "C:\\", currentPath: "C:\\Users", scrollTop: 0 },
+    });
+
+    await submitTypedPath("\\\\nas\\share");
+    await submitTypedPath("C:\\Temp");
+    await waitFor(() => {
+      expect(handleOpenFolderInCurrentTab).toHaveBeenCalledWith("tab-breadcrumb-retyped", "C:\\Temp");
+    });
+    await finishResolvingShare();
+
+    expect(handleOpenFolderInCurrentTab).not.toHaveBeenCalledWith("tab-breadcrumb-retyped", "\\\\nas\\share");
+  });
+
+  it("drops a typed path still resolving once the pane moves", async () => {
+    const finishResolvingShare = mockSlowShareResolve();
+    const handleOpenFolderInCurrentTab = vi.fn().mockResolvedValue(undefined);
+    renderFilesystemPanel({
+      tabId: "tab-breadcrumb-moved",
+      onOpenFolderInCurrentTab: handleOpenFolderInCurrentTab,
+      filesystemState: { currentDrive: "C:\\", currentPath: "C:\\Users", scrollTop: 0 },
+    });
+
+    await submitTypedPath("\\\\nas\\share");
+    fireEvent.click(await screen.findByRole("button", { name: "Drives" }));
+    await screen.findByText("Select a drive");
+    await finishResolvingShare();
+
+    expect(handleOpenFolderInCurrentTab).not.toHaveBeenCalled();
+  });
+
   it("normalizes lowercase drive letter when submitting breadcrumb path input", async () => {
     const handleOpenFolderInCurrentTab = vi.fn().mockResolvedValue(undefined);
 
@@ -643,6 +778,27 @@ describe("FilesystemPanel", () => {
         suppressNotFoundNotification: false,
       });
     });
+  });
+
+  it("leaves the fallback unresolved when the typed path opens", async () => {
+    const handleOpenFolderInCurrentTab = vi.fn().mockResolvedValue(true);
+    renderFilesystemPanel({
+      tabId: "tab-breadcrumb-fallback-unneeded",
+      onOpenFolderInCurrentTab: handleOpenFolderInCurrentTab,
+      recentFoldersEntries: [{ path: "C:\\Users", openedAtMs: 1710806400000, isWorkspace: false }],
+    });
+    fireEvent.doubleClick(await screen.findByRole("button", { name: /C:\\/i }));
+
+    await submitTypedPath("C:\\Use");
+
+    await waitFor(() => {
+      expect(handleOpenFolderInCurrentTab).toHaveBeenCalledWith("tab-breadcrumb-fallback-unneeded", "C:\\Use", {
+        suppressNotFoundNotification: true,
+      });
+    });
+    expect(invoke).not.toHaveBeenCalledWith("filesystem_resolve_typed_path", expect.objectContaining({
+      path: "C:\\Users",
+    }));
   });
 
   it("normalizes lowercase drive letter for both typed and fallback breadcrumb paths", async () => {

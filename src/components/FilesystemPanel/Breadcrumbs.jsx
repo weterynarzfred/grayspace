@@ -254,8 +254,10 @@ function Breadcrumbs({
     setIsPathEditing(true);
   }, [currentPath, focusPathInputRequestKey, isPathEditing]);
 
-  // A new loader lists differently (hidden folders toggled), so earlier suggestions are stale.
+  // A new loader lists differently (hidden folders toggled, or a relative path read against another
+  // folder), so earlier suggestions are stale, and so is a listing still on its way.
   useEffect(() => {
+    folderSuggestionRequestIdRef.current += 1;
     setFolderSuggestionsByParentPath({});
   }, [loadSubfoldersForPath]);
 
