@@ -1,4 +1,5 @@
 import path from "node:path";
+import { Profiler } from "react";
 import { act, createEvent, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { cursorPosition } from "@tauri-apps/api/window";
@@ -5461,7 +5462,7 @@ describe("FilesystemPanel", () => {
     expect(screen.queryByText(reason)).not.toBeInTheDocument();
   });
 
-  it("keeps the previous folder's rows hidden in a folder that failed to load, while New runs there and after it fails", async () => {
+  it("runs New in a folder that failed to load, even after an arrow key, and keeps its error while New runs and after it fails", async () => {
     const listingReason = "Access is denied. (os error 5)";
     const createReason = "The device is not ready. (os error 21)";
     const createFolderGate = Promise.withResolvers();
@@ -5481,12 +5482,13 @@ describe("FilesystemPanel", () => {
     fireEvent.doubleClick(await screen.findByRole("button", { name: /Temp/i }));
     await screen.findByText(listingReason);
 
+    // The arrow finds no row to select, so New doesn't go into a folder of C:\.
+    fireEvent.keyDown(screen.getByLabelText("Filesystem panel"), { key: "ArrowDown" });
     dispatchFilesystemCommand("filesystem.createFolder", "pane-create-in-failed-folder");
     await waitFor(() => {
       expect(invoke).toHaveBeenCalledWith("create_folder", { parentDir: "C:\\Temp", name: "New folder" });
     });
-    // C:\'s rows are still behind the error.
-    expect(screen.queryByRole("button", { name: /notes\.txt/i })).not.toBeInTheDocument();
+    expect(screen.getByText(listingReason)).toBeInTheDocument();
 
     await act(async () => {
       createFolderGate.resolve();
@@ -5500,9 +5502,231 @@ describe("FilesystemPanel", () => {
     });
     await flushPromises();
 
-    expect(screen.queryByRole("button", { name: /notes\.txt/i })).not.toBeInTheDocument();
     expect(screen.getByText(listingReason)).toBeInTheDocument();
     expect(screen.queryByText(createReason)).not.toBeInTheDocument();
+  });
+
+  it("leaves keys nothing to act on in a folder that failed to load", async () => {
+    const listingReason = "Access is denied. (os error 5)";
+    const baseInvoke = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command, payload) => {
+      if (command === "list_directory_page" && payload?.path === "C:\\Temp") throw listingReason;
+      return baseInvoke(command, payload);
+    });
+    const onTabSelectedFilesChange = vi.fn();
+    renderFilesystemPanel({
+      tabId: "tab-keys-in-failed-folder",
+      // C:\ holds a .grayspace: in a tab outside its workspace, Temp would open in a new tab.
+      tabWorkspaceRoot: "C:\\",
+      paneId: "pane-keys-in-failed-folder",
+      onTabSelectedFilesChange,
+      filesystemState: { currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0 },
+    });
+    fireEvent.doubleClick(await screen.findByRole("button", { name: /Temp/i }));
+    await screen.findByText(listingReason);
+    await flushPromises();
+    const callsBefore = invoke.mock.calls.length;
+
+    // Two of C:\'s rows would be selected, so F2 (sent as App's shortcut sends it) would open bulk rename on
+    // them, Delete would recycle them and Enter would open one.
+    const panel = screen.getByLabelText("Filesystem panel");
+    fireEvent.keyDown(panel, { key: "ArrowDown" });
+    fireEvent.keyDown(panel, { key: "ArrowDown", shiftKey: true });
+    dispatchFilesystemCommand("filesystem.renameSelected", "pane-keys-in-failed-folder");
+    fireEvent.keyDown(panel, { key: "Delete" });
+    fireEvent.keyDown(panel, { key: "Enter" });
+    await flushPromises();
+
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(openConfirmMock).not.toHaveBeenCalled();
+    expect(invoke.mock.calls.slice(callsBefore).map(([command]) => command)).toEqual([]);
+    expect(onTabSelectedFilesChange.mock.calls.flatMap(([selection]) => selection.selectedPaths)).toEqual([]);
+  });
+
+  it("leaves keys nothing to act on while a folder loads, and nothing selected once it has", async () => {
+    const tempListing = Promise.withResolvers();
+    const baseInvoke = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command, payload) => {
+      if (command === "list_directory_page" && payload?.path === "C:\\Temp") {
+        await tempListing.promise;
+        return { entries: [{ name: "log.txt", path: "C:\\Temp\\log.txt", is_dir: false }], hasMore: false, totalCount: 1 };
+      }
+      return baseInvoke(command, payload);
+    });
+    const onTabSelectedFilesChange = vi.fn();
+    const onFilesystemStateChange = vi.fn();
+    renderFilesystemPanel({
+      tabId: "tab-keys-while-loading",
+      // C:\ holds a .grayspace: in a tab outside its workspace, Temp would open in a new tab.
+      tabWorkspaceRoot: "C:\\",
+      paneId: "pane-keys-while-loading",
+      onTabSelectedFilesChange,
+      onFilesystemStateChange,
+      filesystemState: { currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0 },
+    });
+    fireEvent.doubleClick(await screen.findByRole("button", { name: /Temp/i }));
+    await screen.findByText("Loading folder contents...");
+
+    // Up twice from nothing selected would land on C:\'s draft.md, and Enter would open it.
+    const panel = screen.getByLabelText("Filesystem panel");
+    fireEvent.keyDown(panel, { key: "ArrowUp" });
+    fireEvent.keyDown(panel, { key: "ArrowUp" });
+    fireEvent.keyDown(panel, { key: "Enter" });
+    await act(async () => {
+      tempListing.resolve();
+    });
+    await screen.findByRole("button", { name: /log\.txt/i });
+
+    expect(invoke).not.toHaveBeenCalledWith("open_path", expect.anything());
+    expect(onTabSelectedFilesChange.mock.calls.flatMap(([selection]) => selection.selectedPaths)).toEqual([]);
+    await waitFor(() => {
+      expect(onFilesystemStateChange).toHaveBeenLastCalledWith(expect.objectContaining({
+        currentPath: "C:\\Temp",
+        selectedPaths: [],
+      }));
+    });
+  });
+
+  it("lets a click on the current crumb join the folder's listing still on its way", async () => {
+    const tempListing = Promise.withResolvers();
+    const baseInvoke = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command, payload) => {
+      if (command === "list_directory_page" && payload?.path === "C:\\Temp") {
+        await tempListing.promise;
+        return { entries: [{ name: "log.txt", path: "C:\\Temp\\log.txt", is_dir: false }], hasMore: false, totalCount: 1 };
+      }
+      return baseInvoke(command, payload);
+    });
+    const tempListings = () => invoke.mock.calls
+      .filter(([command, payload]) => command === "list_directory_page" && payload?.path === "C:\\Temp");
+    renderFilesystemPanel({
+      paneId: "pane-join-listing",
+      filesystemState: { currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0 },
+    });
+    fireEvent.doubleClick(await screen.findByRole("button", { name: /Temp/i }));
+    await screen.findByText("Loading folder contents...");
+
+    // As the second click of a double-click on a crumb would, or a click while a slow folder lists.
+    fireEvent.click(within(screen.getByRole("navigation", { name: "Current path" })).getByRole("button", { name: "Temp" }));
+    await act(async () => {
+      tempListing.resolve();
+    });
+
+    expect(await screen.findByRole("button", { name: /log\.txt/i })).toBeInTheDocument();
+    expect(tempListings()).toHaveLength(1);
+  });
+
+  it("never shows the previous folder's rows under the next folder's path, with none of its listings on their way", async () => {
+    const tempListing = Promise.withResolvers();
+    const baseInvoke = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command, payload) => {
+      if (command === "list_directory_page" && payload?.path === "C:\\Temp") {
+        await tempListing.promise;
+        return { entries: [{ name: "log.txt", path: "C:\\Temp\\log.txt", is_dir: false }], hasMore: false, totalCount: 1 };
+      }
+      return baseInvoke(command, payload);
+    });
+    // Looked at in every commit: navigating renders the new path before the listing even starts.
+    const commits = [];
+    const recordCommit = () => {
+      const contextIdsOf = (boundary) => Array.from(document.querySelectorAll(`[data-contextmenu-boundary="${boundary}"]`))
+        .map((element) => element.dataset.contextId);
+      commits.push({ crumbs: contextIdsOf("breadcrumb"), rows: contextIdsOf("filesystem-entry") });
+    };
+    render(
+      <PanelsDndLayer>
+        <Profiler id="pane-no-stale-commit" onRender={recordCommit}>
+          <FilesystemPanel
+            paneId="pane-no-stale-commit"
+            filesystemState={{ currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0 }}
+          />
+        </Profiler>
+      </PanelsDndLayer>,
+    );
+    fireEvent.doubleClick(await screen.findByRole("button", { name: /Temp/i }));
+    await screen.findByText("Loading folder contents...");
+    await act(async () => {
+      tempListing.resolve();
+    });
+    await screen.findByRole("button", { name: /log\.txt/i });
+
+    const commitsInTemp = commits.filter(({ crumbs }) => crumbs.includes("C:\\Temp"));
+    expect(commitsInTemp.length).toBeGreaterThan(0);
+    expect(commitsInTemp.filter(({ rows }) => rows.includes("C:\\notes.txt"))).toEqual([]);
+  });
+
+  it("lists a folder that failed to load again from its crumb", async () => {
+    const listingReason = "Access is denied. (os error 5)";
+    let isTempReadable = false;
+    const baseInvoke = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command, payload) => {
+      if (command === "list_directory_page" && payload?.path === "C:\\Temp") {
+        if (!isTempReadable) throw listingReason;
+        return { entries: [{ name: "log.txt", path: "C:\\Temp\\log.txt", is_dir: false }], hasMore: false, totalCount: 1 };
+      }
+      return baseInvoke(command, payload);
+    });
+    const tempListings = () => invoke.mock.calls
+      .filter(([command, payload]) => command === "list_directory_page" && payload?.path === "C:\\Temp");
+    renderFilesystemPanel({
+      paneId: "pane-relist-failed-folder",
+      filesystemState: { currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0 },
+    });
+    fireEvent.doubleClick(await screen.findByRole("button", { name: /Temp/i }));
+    await screen.findByText(listingReason);
+    const clickCurrentCrumb = () => fireEvent.click(
+      within(screen.getByRole("navigation", { name: "Current path" })).getByRole("button", { name: "Temp" }),
+    );
+
+    // Still unreadable: the error comes back.
+    clickCurrentCrumb();
+    await waitFor(() => expect(tempListings()).toHaveLength(2));
+    await screen.findByText(listingReason);
+
+    isTempReadable = true;
+    clickCurrentCrumb();
+    await screen.findByRole("button", { name: /log\.txt/i });
+    expect(screen.queryByText(listingReason)).not.toBeInTheDocument();
+    expect(tempListings()).toHaveLength(3);
+  });
+
+  it("lists the folder on screen again from its crumb", async () => {
+    renderFilesystemPanel({
+      paneId: "pane-relist-current-folder",
+      filesystemState: { currentDrive: "C:\\", currentPath: "C:\\Users", scrollTop: 0 },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: /todo\.txt/i }));
+    const usersListings = () => invoke.mock.calls
+      .filter(([command, payload]) => command === "list_directory_page" && payload?.path === "C:\\Users");
+    expect(usersListings()).toHaveLength(1);
+
+    fireEvent.click(within(screen.getByRole("navigation", { name: "Current path" })).getByRole("button", { name: "Users" }));
+
+    expect(await screen.findByRole("button", { name: /todo\.txt/i })).toHaveAttribute("aria-selected", "false");
+    expect(usersListings()).toHaveLength(2);
+  });
+
+  it("shows only the error, not that no items match, for a filter typed in a folder that failed to load", async () => {
+    const listingReason = "Access is denied. (os error 5)";
+    const baseInvoke = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command, payload) => {
+      if (command === "list_directory_page" && payload?.path === "C:\\Temp") throw listingReason;
+      return baseInvoke(command, payload);
+    });
+    renderFilesystemPanel({
+      paneId: "pane-filter-in-failed-folder",
+      filesystemState: { currentDrive: "C:\\", currentPath: "C:\\Temp", scrollTop: 0 },
+    });
+    await screen.findByText(listingReason);
+
+    dispatchFilesystemCommand("filesystem.filterCurrentFolder", "pane-filter-in-failed-folder");
+    fireEvent.change(await screen.findByRole("searchbox", { name: "Filter current folder" }), {
+      target: { value: "log" },
+    });
+    await flushPromises();
+
+    expect(screen.getByText(listingReason)).toBeInTheDocument();
+    expect(screen.queryByText(/No items match/)).not.toBeInTheDocument();
   });
 
   it("leaves a name that starts or ends in a space as it is when it is not edited, and renames it by its path as listed", async () => {

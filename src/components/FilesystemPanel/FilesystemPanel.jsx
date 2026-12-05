@@ -824,7 +824,10 @@ function FilesystemPanel({
             isLoadingDrives,
             isLoadingEntries,
             error,
-            unmatchedFilter: filter && !isSearchActive && hasLoadedCurrentPath && entries.length === 0 ? filter : "",
+            // A folder that failed to load is empty because of the error, not the filter.
+            unmatchedFilter: filter && !isSearchActive && hasLoadedCurrentPath && !error && entries.length === 0
+              ? filter
+              : "",
             search: isSearchActive
               ? {
                 query: searchQuery.trim(),

@@ -2,6 +2,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import useFilesystemNavigation from "./useFilesystemNavigation";
+import useFilesystemPanelLoadMore from "./useFilesystemPanelLoadMore";
 import { getPaneHistory, getPaneHistoryKey } from "../operations/filesystemOperationHistory";
 import {
   cancelFilesystemOperation,
@@ -1451,6 +1452,225 @@ describe("useFilesystemNavigation", () => {
     });
     expect(result.current.canGoBack).toBe(true);
     expect(result.current.canGoForward).toBe(false);
+  });
+
+  it("drops the listed entries as it navigates, and lists the folder on screen again when navigated to", async () => {
+    const usersListing = createDeferred();
+    let isUsersReadable = false;
+    invoke.mockImplementation(async (command, payload) => {
+      if (command === "list_drives")
+        return [{ name: "C:", path: "C:\\" }];
+
+      if (command === "list_directory_page" && payload?.path === "C:\\")
+        return { entries: [{ name: "Users", path: "C:\\Users", is_dir: true }], hasMore: true, totalCount: 300 };
+
+      if (command === "list_directory_page") {
+        await usersListing.promise;
+        if (!isUsersReadable) throw "Access is denied. (os error 5)";
+        return { entries: [{ name: "todo.txt", path: "C:\\Users\\todo.txt", is_dir: false }], hasMore: false, totalCount: 1 };
+      }
+
+      if (command === "filesystem_watch_start" || command === "filesystem_watch_stop")
+        return null;
+
+      throw new Error(`Unhandled invoke: ${command}`);
+    });
+    const usersListingCount = () => invoke.mock.calls
+      .filter(([command, payload]) => command === "list_directory_page" && payload?.path === "C:\\Users").length;
+
+    // Every render, as the one that applies the navigation comes before the listing starts.
+    const renders = [];
+    const { result } = renderHook(() => {
+      const navigation = useFilesystemNavigation({ currentDrive: "C:\\", currentPath: "C:\\" }, { tabId, paneId: PANE_ID });
+      renders.push({
+        path: navigation.currentPath,
+        entryCount: navigation.entries.length,
+        hasMoreEntries: navigation.hasMoreEntries,
+        totalEntriesCount: navigation.totalEntriesCount,
+      });
+      return navigation;
+    });
+    await waitFor(() => {
+      expect(result.current.totalEntriesCount).toBe(300);
+    });
+
+    act(() => {
+      result.current.navigateToPath("C:\\Users");
+    });
+    await act(async () => {
+      usersListing.resolve();
+    });
+    await waitFor(() => {
+      expect(result.current.error).toBe("Access is denied. (os error 5)");
+    });
+    const rendersInUsers = renders.filter(({ path }) => path === "C:\\Users");
+    expect(rendersInUsers.length).toBeGreaterThan(0);
+    expect(rendersInUsers.filter(({ entryCount, hasMoreEntries, totalEntriesCount }) => (
+      entryCount > 0 || hasMoreEntries || totalEntriesCount > 0
+    ))).toEqual([]);
+    expect(usersListingCount()).toBe(1);
+
+    isUsersReadable = true;
+    act(() => {
+      result.current.navigateToPath("C:\\Users");
+    });
+    await waitFor(() => {
+      expect(result.current.entries.map((entry) => entry.name)).toEqual(["todo.txt"]);
+    });
+    expect(result.current.error).toBe("");
+    await flushPromises();
+    expect(usersListingCount()).toBe(2);
+  });
+
+  it("drops entries of the folder left that land before the navigation renders, even once the next folder fails to load", async () => {
+    const rootRefresh = createDeferred();
+    let isRootRefreshHeld = false;
+    invoke.mockImplementation(async (command, payload) => {
+      if (command === "list_drives")
+        return [{ name: "C:", path: "C:\\" }];
+
+      if (command === "list_directory_page" && payload?.path === "C:\\") {
+        if (isRootRefreshHeld) await rootRefresh.promise;
+        return { entries: [{ name: "Users", path: "C:\\Users", is_dir: true }], hasMore: true, totalCount: 300 };
+      }
+
+      if (command === "list_directory_page")
+        throw "Access is denied. (os error 5)";
+
+      if (command === "filesystem_watch_start" || command === "filesystem_watch_stop")
+        return null;
+
+      throw new Error(`Unhandled invoke: ${command}`);
+    });
+
+    const renders = [];
+    const { result } = renderHook(() => {
+      const navigation = useFilesystemNavigation({ currentDrive: "C:\\", currentPath: "C:\\" }, { tabId, paneId: PANE_ID });
+      renders.push({
+        path: navigation.currentPath,
+        isLoadingEntries: navigation.isLoadingEntries,
+        entryCount: navigation.entries.length,
+        hasMoreEntries: navigation.hasMoreEntries,
+        totalEntriesCount: navigation.totalEntriesCount,
+      });
+      return navigation;
+    });
+    await waitFor(() => {
+      expect(result.current.entries).toHaveLength(1);
+      expect(filesystemWatchHandler).toBeTypeOf("function");
+    });
+
+    // A change in C:\ starts a refresh, held until the pane has moved on.
+    isRootRefreshHeld = true;
+    const watchId = invoke.mock.calls.find(([command]) => command === "filesystem_watch_start")[1].watchId;
+    vi.useFakeTimers();
+    try {
+      await filesystemWatchHandler({ payload: { watchId, changedPath: "C:\\new.txt" } });
+      await advanceTimersBy(150);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // A navigation made after an await renders a moment later; act holds that moment open while the
+    // refresh lands.
+    await act(async () => {
+      result.current.navigateToPath("C:\\Users");
+      rootRefresh.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await waitFor(() => {
+      expect(result.current.error).toBe("Access is denied. (os error 5)");
+    });
+
+    expect(result.current.currentPath).toBe("C:\\Users");
+    expect(result.current.entries).toEqual([]);
+    // The render that applies the navigation comes before the load effect; every one from there on, with the
+    // listing under way, is clear of them.
+    const loadingRendersInUsers = renders
+      .filter(({ path, isLoadingEntries }) => path === "C:\\Users" && isLoadingEntries);
+    expect(loadingRendersInUsers.length).toBeGreaterThan(0);
+    expect(loadingRendersInUsers.filter(({ entryCount, hasMoreEntries, totalEntriesCount }) => (
+      entryCount > 0 || hasMoreEntries || totalEntriesCount > 0
+    ))).toEqual([]);
+  });
+
+  it("pages on from the listing a navigation starts, not from entries that landed before it rendered", async () => {
+    const rootEntries = Array.from({ length: 1000 }, (_, index) => {
+      const name = `f${String(index).padStart(4, "0")}`;
+      return { name, path: `C:\\${name}`, is_dir: false };
+    });
+    const rootRefresh = createDeferred();
+    let isRootRefreshHeld = false;
+    invoke.mockImplementation(async (command, payload) => {
+      if (command === "list_drives")
+        return [{ name: "C:", path: "C:\\" }];
+
+      if (command === "list_directory_page") {
+        if (isRootRefreshHeld && payload.refresh) {
+          isRootRefreshHeld = false;
+          await rootRefresh.promise;
+        }
+        const pageEntries = rootEntries.slice(payload.offset, payload.offset + payload.limit);
+        return {
+          entries: pageEntries,
+          hasMore: payload.offset + pageEntries.length < rootEntries.length,
+          totalCount: rootEntries.length,
+        };
+      }
+
+      if (command === "filesystem_watch_start" || command === "filesystem_watch_stop")
+        return null;
+
+      throw new Error(`Unhandled invoke: ${command}`);
+    });
+
+    const { result } = renderHook(() => {
+      const navigation = useFilesystemNavigation({ currentDrive: "C:\\", currentPath: "C:\\" }, { tabId, paneId: PANE_ID });
+      // Scrolled to row 460, the panel loads pages until 600 rows are listed.
+      useFilesystemPanelLoadMore({
+        panelRef: { current: null },
+        handlePanelListScroll: () => {},
+        scheduleEntryWindowRecompute: () => {},
+        isEntryWindowingEnabled: true,
+        hasMoreEntries: navigation.hasMoreEntries,
+        isLoadingEntries: navigation.isLoadingEntries,
+        isLoadingMoreEntries: navigation.isLoadingMoreEntries,
+        loadMoreEntries: navigation.loadMoreEntries,
+        isBrowsing: true,
+        treeRowsCount: navigation.entries.length,
+        virtualEndIndex: 460,
+      });
+      return navigation;
+    });
+    await waitFor(() => {
+      expect(result.current.entries).toHaveLength(600);
+      expect(filesystemWatchHandler).toBeTypeOf("function");
+    });
+
+    // A change in C:\ starts a refresh of its first 360 rows, held until the pane is navigated to C:\ again.
+    isRootRefreshHeld = true;
+    const watchId = invoke.mock.calls.find(([command]) => command === "filesystem_watch_start")[1].watchId;
+    vi.useFakeTimers();
+    try {
+      await filesystemWatchHandler({ payload: { watchId, changedPath: "C:\\new.txt" } });
+      await advanceTimersBy(150);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // The refresh lands before the navigation renders, so that render holds its 360 rows, with more to come.
+    await act(async () => {
+      result.current.navigateToPath("C:\\");
+      rootRefresh.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await waitFor(() => {
+      expect(result.current.entries).toHaveLength(600);
+      expect(result.current.isLoadingMoreEntries).toBe(false);
+    });
+
+    expect(result.current.entries.map((entry) => entry.name))
+      .toEqual(rootEntries.slice(0, 600).map((entry) => entry.name));
   });
 
   it("loads additional directory pages on demand", async () => {

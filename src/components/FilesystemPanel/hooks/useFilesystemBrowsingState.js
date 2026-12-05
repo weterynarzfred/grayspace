@@ -82,11 +82,16 @@ export default function useFilesystemBrowsingState({
   const [hasMoreEntries, setHasMoreEntries] = useState(false);
   const [totalEntriesCount, setTotalEntriesCount] = useState(0);
   const [hasLoadedCurrentPath, setHasLoadedCurrentPath] = useState(initialLocation.currentPath === "");
+  // Every navigation lists its folder, even the one already on screen, so going there again retries a
+  // folder that failed to load.
+  const [loadRequestKey, setLoadRequestKey] = useState(0);
   const [error, setError] = useState("");
   const [filter, setFilter] = useState("");
   const [canGoBack, setCanGoBack] = useState(false);
   const [canGoForward, setCanGoForward] = useState(false);
   const currentPathRef = useRef(initialLocation.currentPath);
+  // The folder whose first page is on its way.
+  const loadingPathRef = useRef("");
   const entriesRef = useRef([]);
   const loadMoreInFlightRef = useRef(false);
   const historyStackRef = useRef([initialLocation]);
@@ -165,6 +170,15 @@ export default function useFilesystemBrowsingState({
 
     setCurrentDrive(normalizedLocation.currentDrive);
     setCurrentPath(normalizedLocation.currentPath);
+    // Dropped with the path, not once the new listing arrives: hidden behind the loading message or an
+    // error, the entries still take keys and commands (Delete, Enter, New), which would act on them as
+    // the new folder's.
+    setEntries([]);
+    setHasMoreEntries(false);
+    setTotalEntriesCount(0);
+    // A listing of this folder still on its way will do: a new one would wait behind it, then replace it
+    // (the second click of a double-click on a crumb, clicks while a slow folder lists).
+    if (normalizedLocation.currentPath !== loadingPathRef.current) setLoadRequestKey((current) => current + 1);
     setFilter("");
     setSearchQueryState("");
     clearSelection();
@@ -263,9 +277,6 @@ export default function useFilesystemBrowsingState({
       currentDrive: "",
       currentPath: "",
     }, options);
-    setEntries([]);
-    setHasMoreEntries(false);
-    setTotalEntriesCount(0);
     setIsLoadingMoreEntries(false);
   }, [applyBrowsingLocation]);
 
@@ -299,10 +310,17 @@ export default function useFilesystemBrowsingState({
     let cancelled = false;
 
     async function loadDirectory() {
+      loadingPathRef.current = currentPath;
       setHasLoadedCurrentPath(false);
       setIsLoadingEntries(true);
       setIsLoadingMoreEntries(false);
       setError("");
+      // Dropped here too: a navigation made after an await renders a moment later, and a listing still on
+      // its way, of the folder left or of this one navigated to again, can land in between and bring
+      // entries back.
+      setEntries([]);
+      setHasMoreEntries(false);
+      setTotalEntriesCount(0);
 
       try {
         listedOptionsRef.current = listingOptionsRef.current;
@@ -323,6 +341,7 @@ export default function useFilesystemBrowsingState({
         }
       } finally {
         if (!cancelled) {
+          loadingPathRef.current = "";
           setIsLoadingEntries(false);
           setHasLoadedCurrentPath(true);
         }
@@ -332,8 +351,9 @@ export default function useFilesystemBrowsingState({
     loadDirectory();
     return () => {
       cancelled = true;
+      loadingPathRef.current = "";
     };
-  }, [applyLoadedEntries, clearSelection, currentPath]);
+  }, [applyLoadedEntries, clearSelection, currentPath, loadRequestKey]);
 
   // Re-sorting and re-filtering keep the current entries on screen until the new ones arrive.
   useEffect(() => {
@@ -369,6 +389,9 @@ export default function useFilesystemBrowsingState({
     const pathToLoad = currentPathRef.current;
     if (
       !pathToLoad
+      // The commit that applies a navigation can still hold entries of a listing that landed before it
+      // rendered, and the load effect has already started the new listing: paging on would mix the two.
+      || loadingPathRef.current
       || isLoadingEntries
       || isLoadingMoreEntries
       || !hasMoreEntries
