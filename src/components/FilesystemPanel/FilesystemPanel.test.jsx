@@ -5729,6 +5729,29 @@ describe("FilesystemPanel", () => {
     expect(screen.queryByText(/No items match/)).not.toBeInTheDocument();
   });
 
+  it("shows search results under the error of a folder that failed to load, not hidden behind it", async () => {
+    // A drive that wasn't ready a moment ago, say: the search finds what the listing couldn't.
+    const listingReason = "The device is not ready. (os error 21)";
+    const baseInvoke = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command, payload) => {
+      if (command === "list_directory_page" && payload?.path === "C:\\Temp") throw listingReason;
+      return baseInvoke(command, payload);
+    });
+    renderFilesystemPanel({
+      paneId: "pane-search-in-failed-folder",
+      filesystemState: { currentDrive: "C:\\", currentPath: "C:\\Temp", scrollTop: 0 },
+    });
+    await screen.findByText(listingReason);
+
+    await showSearchResults("pane-search-in-failed-folder", "setup", [
+      { name: "setup.exe", path: "C:\\Temp\\setup.exe", is_dir: false },
+    ]);
+
+    // Hidden, the result would still take keys: Down and Enter would run it unseen.
+    expect(await screen.findByRole("button", { name: /setup\.exe/i })).toBeInTheDocument();
+    expect(screen.getByText(listingReason)).toBeInTheDocument();
+  });
+
   it("leaves a name that starts or ends in a space as it is when it is not edited, and renames it by its path as listed", async () => {
     // Names other programs can make, which Windows lists as they are.
     const spacedEntries = [

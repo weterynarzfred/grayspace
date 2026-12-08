@@ -823,7 +823,10 @@ function FilesystemPanel({
             isBrowsing,
             isLoadingDrives,
             isLoadingEntries,
-            error,
+            // An error hides the folder's rows but not search results, which don't come from its listing:
+            // the error shows above them instead. Hidden, they would still take keys (Enter would open or
+            // run one unseen).
+            error: isSearchActive ? "" : error,
             // A folder that failed to load is empty because of the error, not the filter.
             unmatchedFilter: filter && !isSearchActive && hasLoadedCurrentPath && !error && entries.length === 0
               ? filter
