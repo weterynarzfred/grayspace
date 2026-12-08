@@ -5433,15 +5433,16 @@ describe("FilesystemPanel", () => {
     await waitFor(() => {
       expect(pushNotificationMock).toHaveBeenCalledWith({ title, message: reason, tone: "error" });
     });
-    // The listing would blank in the render after the toast.
+    // The error would show in the render after the toast.
     await flushPromises();
 
     expect(screen.getByRole("button", { name: /notes\.txt/i })).toBeInTheDocument();
     expect(screen.queryByText(reason)).not.toBeInTheDocument();
   });
 
-  it("shows the folder's rows and the rename box after New, when an earlier error hid the rows", async () => {
-    // A watch that failed stands for any error that hides a listed folder's rows.
+  it.each(["folder-tree", "details", "grid", "foldable-grid"])("shows a listed folder's rows under an error: %s", async (viewType) => {
+    // A watch that failed stands for any error raised over a listed folder. Hidden, its rows would still take
+    // keys: Up, Up and Enter would open draft.md unseen.
     const reason = "The folder can't be watched.";
     const baseInvoke = invoke.getMockImplementation();
     invoke.mockImplementation(async (command, payload) => {
@@ -5449,16 +5450,39 @@ describe("FilesystemPanel", () => {
       return baseInvoke(command, payload);
     });
     renderFilesystemPanel({
+      paneId: `pane-rows-under-error-${viewType}`,
+      filesystemState: { currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0, viewType },
+    });
+    await screen.findByText(reason);
+
+    expect(await screen.findByRole("button", { name: /notes\.txt/i })).toBeInTheDocument();
+  });
+
+  it("drops an error about the folder once New lists it again, and shows the rename box", async () => {
+    // A refresh that failed stands for any error about a listed folder.
+    const reason = "The device is not ready. (os error 21)";
+    let isRootReadable = true;
+    const baseInvoke = invoke.getMockImplementation();
+    invoke.mockImplementation(async (command, payload) => {
+      if (command === "list_directory_page" && payload?.path === "C:\\" && !isRootReadable) throw reason;
+      return baseInvoke(command, payload);
+    });
+    renderFilesystemPanel({
       paneId: "pane-create-after-error",
       filesystemState: { currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0 },
     });
+    await screen.findByRole("button", { name: /notes\.txt/i });
+    isRootReadable = false;
+    const rootWatchId = invoke.mock.calls.findLast(([command, payload]) => (
+      command === "filesystem_watch_start" && payload?.path === "C:\\"
+    ))?.[1]?.watchId;
+    await filesystemWatchCallback({ payload: { watchId: rootWatchId, changedPath: "C:\\notes.txt" } });
     await screen.findByText(reason);
-    expect(screen.queryByRole("button", { name: /notes\.txt/i })).not.toBeInTheDocument();
+    isRootReadable = true;
 
     dispatchFilesystemCommand("filesystem.createFolder", "pane-create-after-error");
 
     expect(await screen.findByRole("textbox")).toHaveValue("New folder");
-    expect(screen.getByRole("button", { name: /notes\.txt/i })).toBeInTheDocument();
     expect(screen.queryByText(reason)).not.toBeInTheDocument();
   });
 

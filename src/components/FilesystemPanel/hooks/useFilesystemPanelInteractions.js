@@ -75,7 +75,8 @@ export default function useFilesystemPanelInteractions({
   getVerticalNeighbourPath = undefined,
   // False where folders are cells that don't open in place (grid view): Right/Left then move.
   canOpenFoldersWithArrows = true,
-  // True while pages of the folder are left to load: the last loaded entry isn't the last one yet.
+  // True while the listing has pages left to load: the last loaded entry isn't the last one yet. A page or
+  // refresh that fails ends the listing at the entries loaded.
   hasMoreEntries = false,
   // (path) => scrolls the view to where the entry is. A long list renders only a window of its rows
   // (useVirtualizedEntryWindow), so an entry outside it has no element to scroll into view.
@@ -616,8 +617,9 @@ export default function useFilesystemPanelInteractions({
     const direction = key === "ArrowDown" || key === "ArrowRight" ? 1 : -1;
 
     if (key === "ArrowDown" || key === "ArrowUp") {
-      // A Shift range stops at the first and the last entry. Plain arrows loop around once the
-      // whole folder is loaded; until then they stop too, at the first and the last loaded entry.
+      // A Shift range stops at the first and the last entry. Plain arrows loop around once the listing
+      // ends (the whole folder, or as far as it got before a page or refresh failed); until then they stop
+      // too, at the first and the last loaded entry.
       const wraps = !isExtendingRange && !hasMoreEntries;
       const nextPath = isTileLayout && referencePath
         ? getVerticalNeighbourPath(referencePath, direction, wraps)

@@ -108,6 +108,80 @@ function cancelRunningOperation() {
   cancelFilesystemOperation(tabId, getTabOperations(tabId).running.id);
 }
 
+function makeRootEntries(count) {
+  return Array.from({ length: count }, (_, index) => {
+    const name = `f${String(index).padStart(4, "0")}`;
+    return { name, path: `C:\\${name}`, is_dir: false };
+  });
+}
+
+// C:\ lists `rootEntries` a page at a time. `beforePage(payload)` runs ahead of each page, to hold it or fail it.
+// Pages are answered one at a time in the order asked for, as the backend's sync command answers them: a page
+// held holds back every later one.
+function mockRootListing(rootEntries, beforePage) {
+  let lastPage = Promise.resolve();
+  invoke.mockImplementation(async (command, payload) => {
+    if (command === "list_drives")
+      return [{ name: "C:", path: "C:\\" }];
+
+    if (command === "list_directory_page") {
+      const page = lastPage.then(async () => {
+        await beforePage(payload);
+        const pageEntries = rootEntries.slice(payload.offset, payload.offset + payload.limit);
+        return {
+          entries: pageEntries,
+          hasMore: payload.offset + pageEntries.length < rootEntries.length,
+          totalCount: rootEntries.length,
+        };
+      });
+      lastPage = page.catch(() => {});
+      return page;
+    }
+
+    if (command === "filesystem_watch_start" || command === "filesystem_watch_stop")
+      return null;
+
+    throw new Error(`Unhandled invoke: ${command}`);
+  });
+}
+
+// The pane in C:\ with the panel's paging, its rows scrolled to `virtualEndIndex`: the panel loads pages
+// until more than 40 rows are listed past that one. `rerender({ virtualEndIndex })` scrolls.
+function renderNavigationScrolledTo(virtualEndIndex) {
+  return renderHook(({ virtualEndIndex: scrolledTo }) => {
+    const navigation = useFilesystemNavigation({ currentDrive: "C:\\", currentPath: "C:\\" }, { tabId, paneId: PANE_ID });
+    useFilesystemPanelLoadMore({
+      panelRef: { current: null },
+      handlePanelListScroll: () => {},
+      scheduleEntryWindowRecompute: () => {},
+      isEntryWindowingEnabled: true,
+      hasMoreEntries: navigation.hasMoreEntries,
+      isLoadingEntries: navigation.isLoadingEntries,
+      isLoadingMoreEntries: navigation.isLoadingMoreEntries,
+      loadMoreEntries: navigation.loadMoreEntries,
+      isBrowsing: true,
+      treeRowsCount: navigation.entries.length,
+      virtualEndIndex: scrolledTo,
+    });
+    return navigation;
+  }, { initialProps: { virtualEndIndex } });
+}
+
+// A change in C:\ reaches the pane's watcher, which refreshes the folder.
+async function reportChangeInRoot() {
+  const watchId = invoke.mock.calls.find(([command]) => command === "filesystem_watch_start")[1].watchId;
+  vi.useFakeTimers();
+  try {
+    await filesystemWatchHandler({ payload: { watchId, changedPath: "C:\\new.txt" } });
+    await advanceTimersBy(150);
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
+const pageRequestsAt = (offset) => invoke.mock.calls
+  .filter(([command, payload]) => command === "list_directory_page" && payload.offset === offset);
+
 describe("useFilesystemNavigation", () => {
   beforeEach(() => {
     invoke.mockReset();
@@ -193,21 +267,7 @@ describe("useFilesystemNavigation", () => {
       expect(filesystemWatchHandler).toBeTypeOf("function");
     });
 
-    const watchStartCall = invoke.mock.calls.find(([command]) => command === "filesystem_watch_start");
-    const watchId = watchStartCall?.[1]?.watchId;
-
-    vi.useFakeTimers();
-    try {
-      await filesystemWatchHandler?.({
-        payload: {
-          watchId,
-          changedPath: "C:\\new.txt",
-        },
-      });
-      await advanceTimersBy(150);
-    } finally {
-      vi.useRealTimers();
-    }
+    await reportChangeInRoot();
 
     await waitFor(() => {
       expect(result.current.entries.map((entry) => entry.path)).toEqual([
@@ -1562,14 +1622,7 @@ describe("useFilesystemNavigation", () => {
 
     // A change in C:\ starts a refresh, held until the pane has moved on.
     isRootRefreshHeld = true;
-    const watchId = invoke.mock.calls.find(([command]) => command === "filesystem_watch_start")[1].watchId;
-    vi.useFakeTimers();
-    try {
-      await filesystemWatchHandler({ payload: { watchId, changedPath: "C:\\new.txt" } });
-      await advanceTimersBy(150);
-    } finally {
-      vi.useRealTimers();
-    }
+    await reportChangeInRoot();
 
     // A navigation made after an await renders a moment later; act holds that moment open while the
     // refresh lands.
@@ -1595,53 +1648,18 @@ describe("useFilesystemNavigation", () => {
   });
 
   it("pages on from the listing a navigation starts, not from entries that landed before it rendered", async () => {
-    const rootEntries = Array.from({ length: 1000 }, (_, index) => {
-      const name = `f${String(index).padStart(4, "0")}`;
-      return { name, path: `C:\\${name}`, is_dir: false };
-    });
+    const rootEntries = makeRootEntries(1000);
     const rootRefresh = createDeferred();
     let isRootRefreshHeld = false;
-    invoke.mockImplementation(async (command, payload) => {
-      if (command === "list_drives")
-        return [{ name: "C:", path: "C:\\" }];
-
-      if (command === "list_directory_page") {
-        if (isRootRefreshHeld && payload.refresh) {
-          isRootRefreshHeld = false;
-          await rootRefresh.promise;
-        }
-        const pageEntries = rootEntries.slice(payload.offset, payload.offset + payload.limit);
-        return {
-          entries: pageEntries,
-          hasMore: payload.offset + pageEntries.length < rootEntries.length,
-          totalCount: rootEntries.length,
-        };
+    mockRootListing(rootEntries, async (payload) => {
+      if (isRootRefreshHeld && payload.refresh) {
+        isRootRefreshHeld = false;
+        await rootRefresh.promise;
       }
-
-      if (command === "filesystem_watch_start" || command === "filesystem_watch_stop")
-        return null;
-
-      throw new Error(`Unhandled invoke: ${command}`);
     });
 
-    const { result } = renderHook(() => {
-      const navigation = useFilesystemNavigation({ currentDrive: "C:\\", currentPath: "C:\\" }, { tabId, paneId: PANE_ID });
-      // Scrolled to row 460, the panel loads pages until 600 rows are listed.
-      useFilesystemPanelLoadMore({
-        panelRef: { current: null },
-        handlePanelListScroll: () => {},
-        scheduleEntryWindowRecompute: () => {},
-        isEntryWindowingEnabled: true,
-        hasMoreEntries: navigation.hasMoreEntries,
-        isLoadingEntries: navigation.isLoadingEntries,
-        isLoadingMoreEntries: navigation.isLoadingMoreEntries,
-        loadMoreEntries: navigation.loadMoreEntries,
-        isBrowsing: true,
-        treeRowsCount: navigation.entries.length,
-        virtualEndIndex: 460,
-      });
-      return navigation;
-    });
+    // Scrolled to row 460, the panel loads pages until 600 rows are listed.
+    const { result } = renderNavigationScrolledTo(460);
     await waitFor(() => {
       expect(result.current.entries).toHaveLength(600);
       expect(filesystemWatchHandler).toBeTypeOf("function");
@@ -1649,14 +1667,7 @@ describe("useFilesystemNavigation", () => {
 
     // A change in C:\ starts a refresh of its first 360 rows, held until the pane is navigated to C:\ again.
     isRootRefreshHeld = true;
-    const watchId = invoke.mock.calls.find(([command]) => command === "filesystem_watch_start")[1].watchId;
-    vi.useFakeTimers();
-    try {
-      await filesystemWatchHandler({ payload: { watchId, changedPath: "C:\\new.txt" } });
-      await advanceTimersBy(150);
-    } finally {
-      vi.useRealTimers();
-    }
+    await reportChangeInRoot();
 
     // The refresh lands before the navigation renders, so that render holds its 360 rows, with more to come.
     await act(async () => {
@@ -1671,6 +1682,103 @@ describe("useFilesystemNavigation", () => {
 
     expect(result.current.entries.map((entry) => entry.name))
       .toEqual(rootEntries.slice(0, 600).map((entry) => entry.name));
+  });
+
+  it("ends the listing at the rows it has when a page fails, until the folder is listed again", async () => {
+    const reason = "The specified network name is no longer available. (os error 64)";
+    let isShareDown = true;
+    mockRootListing(makeRootEntries(300), async (payload) => {
+      // As over a network: the reply comes a moment later, so the panel renders in between.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      if (isShareDown && payload.offset > 0) throw reason;
+    });
+
+    // Scrolled to row 110, the panel wants a second page once the first is listed, but no third.
+    const { result } = renderNavigationScrolledTo(110);
+    await waitFor(() => expect(result.current.error).toBe(reason));
+    // Outside act React renders through its scheduler, as in the app, between the replies.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    expect(pageRequestsAt(120)).toHaveLength(1);
+    expect(result.current.entries).toHaveLength(120);
+    expect(result.current.hasMoreEntries).toBe(false);
+    expect(result.current.totalEntriesCount).toBe(120);
+
+    isShareDown = false;
+    await act(async () => {
+      result.current.navigateToPath("C:\\");
+    });
+
+    await waitFor(() => expect(result.current.entries).toHaveLength(240));
+    expect(result.current.error).toBe("");
+    expect(result.current.hasMoreEntries).toBe(true);
+  });
+
+  it("pages on, with no error, when a page asked for before the folder was listed again fails", async () => {
+    const firstSecondPage = createDeferred();
+    let secondPageCount = 0;
+    mockRootListing(makeRootEntries(300), async (payload) => {
+      // The first request for the second page fails once released; the next ones work.
+      if (payload.offset === 120 && secondPageCount++ === 0) {
+        await firstSecondPage.promise;
+        throw "The specified network name is no longer available. (os error 64)";
+      }
+    });
+
+    // Scrolled to row 110, the panel wants a second page once the first is listed, but no third.
+    const { result } = renderNavigationScrolledTo(110);
+    await waitFor(() => expect(secondPageCount).toBe(1));
+
+    // Another pane's failed read dropped C:\'s cached listing, so the second page reads the folder afresh, over a
+    // share that has just gone. The pane is navigated to C:\ again during that read, and the share is back for the
+    // new listing's.
+    await act(async () => {
+      result.current.navigateToPath("C:\\");
+    });
+    await act(async () => {
+      firstSecondPage.resolve();
+    });
+
+    await waitFor(() => expect(result.current.entries).toHaveLength(240));
+    expect(result.current.error).toBe("");
+    expect(result.current.hasMoreEntries).toBe(true);
+  });
+
+  it("ends the listing at the rows it has when a refresh fails, until the folder is listed again", async () => {
+    const reason = "The specified network name is no longer available. (os error 64)";
+    let isShareDown = false;
+    mockRootListing(makeRootEntries(300), async () => {
+      if (isShareDown) throw reason;
+    });
+
+    // Scrolled to row 110, the panel lists two pages of the folder's three.
+    const { result, rerender } = renderNavigationScrolledTo(110);
+    await waitFor(() => {
+      expect(result.current.entries).toHaveLength(240);
+      expect(filesystemWatchHandler).toBeTypeOf("function");
+    });
+
+    isShareDown = true;
+    await reportChangeInRoot();
+    await waitFor(() => expect(result.current.error).toBe(reason));
+
+    // The share is back and the view scrolls to the end, but no page follows on from the rows of a failed
+    // refresh.
+    isShareDown = false;
+    rerender({ virtualEndIndex: 230 });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    expect(pageRequestsAt(240)).toHaveLength(0);
+    expect(result.current.entries).toHaveLength(240);
+    expect(result.current.hasMoreEntries).toBe(false);
+    expect(result.current.totalEntriesCount).toBe(240);
+
+    await act(async () => {
+      result.current.navigateToPath("C:\\");
+    });
+
+    await waitFor(() => expect(result.current.entries).toHaveLength(300));
+    expect(result.current.error).toBe("");
   });
 
   it("loads additional directory pages on demand", async () => {

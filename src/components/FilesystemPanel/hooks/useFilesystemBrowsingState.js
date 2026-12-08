@@ -170,9 +170,9 @@ export default function useFilesystemBrowsingState({
 
     setCurrentDrive(normalizedLocation.currentDrive);
     setCurrentPath(normalizedLocation.currentPath);
-    // Dropped with the path, not once the new listing arrives: hidden behind the loading message or an
-    // error, the entries still take keys and commands (Delete, Enter, New), which would act on them as
-    // the new folder's.
+    // Dropped with the path, not once the new listing arrives: hidden behind the loading message, or shown
+    // under the error of a listing that fails, the entries would take keys and commands (Delete, Enter, New)
+    // as the new folder's.
     setEntries([]);
     setHasMoreEntries(false);
     setTotalEntriesCount(0);
@@ -256,14 +256,21 @@ export default function useFilesystemBrowsingState({
       });
       if (currentPathRef.current !== normalizedPath || listedOptionsRef.current !== listingOptions) return;
       applyLoadedEntries(refreshedPage.entries, normalizedPath);
-      // The rows are this folder's own now, so an earlier error (a drive that wasn't ready, a watch
-      // that failed) no longer hides them, nor the item New just made.
+      // The folder lists again, so an earlier error about it (a drive that wasn't ready, a page that failed)
+      // no longer applies. A failed watch's goes too: the pane has one error slot.
       setError("");
       setHasMoreEntries(refreshedPage.hasMore);
       setTotalEntriesCount(refreshedPage.totalCount);
     } catch (refreshError) {
       if (currentPathRef.current !== normalizedPath) return;
       setError(getNavigationErrorMessage(refreshError, "Failed to refresh folder."));
+      // The listing ends at the rows it has until the folder is listed again. The backend keeps no copy of a
+      // folder it failed to read, so the next page would come from a fresh read, which needn't continue these
+      // rows: the folder may have changed since they were read, and a failed re-sort or re-filter leaves them
+      // sorted or filtered the old way. Pages would skip rows, and one holding only rows already on screen
+      // would be asked for again and again.
+      setHasMoreEntries(false);
+      setTotalEntriesCount(entriesRef.current.length);
     }
   }, [applyLoadedEntries, loadEntriesUpToCount, refreshSearchResults]);
 
@@ -422,8 +429,13 @@ export default function useFilesystemBrowsingState({
       setHasMoreEntries(nextPage.hasMore);
       setTotalEntriesCount(Math.max(nextPage.totalCount, mergedEntries.length));
     } catch (loadError) {
-      if (currentPathRef.current !== pathToLoad) return;
+      // A page of a listing since replaced says nothing about the rows on screen.
+      if (currentPathRef.current !== pathToLoad || listedOptionsRef.current !== listedOptions) return;
       setError(getNavigationErrorMessage(loadError, "Failed to load more entries."));
+      // The listing ends at the rows it has until the folder is listed again. Left open, it would have the
+      // panel ask for the same page as soon as this renders, and again, while the view sits at the end.
+      setHasMoreEntries(false);
+      setTotalEntriesCount(entriesRef.current.length);
     } finally {
       loadMoreInFlightRef.current = false;
       if (currentPathRef.current === pathToLoad) setIsLoadingMoreEntries(false);

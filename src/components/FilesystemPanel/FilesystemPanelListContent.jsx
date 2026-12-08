@@ -43,7 +43,6 @@ export default function FilesystemPanelListContent({
     isBrowsing = false,
     isLoadingDrives = false,
     isLoadingEntries = false,
-    error = "",
     unmatchedFilter = "",
     search = null,
   } = browse;
@@ -167,7 +166,9 @@ export default function FilesystemPanelListContent({
         onSelectRecentFolder={onSelectRecentFolder}
       />
 
-      {!isLoadingEntries && !error && isGridView && (
+      {/* An error shows above the rows of every view instead of hiding them: hidden, they would still take
+        keys and commands (Enter would open one unseen). */}
+      {!isLoadingEntries && isGridView && (
         <FilesystemPanelGridContent
           paneId={paneId}
           entries={gridEntries}
@@ -202,7 +203,7 @@ export default function FilesystemPanelListContent({
         className={`${styles.searchStatus} ${search.status === "error" ? styles.searchError : ""}`}
         role="status"
       >{describeSearch(search)}</p>}
-      {!isLoadingEntries && !error && isFoldableGridView && (
+      {!isLoadingEntries && isFoldableGridView && (
         <FilesystemPanelFoldableGridContent
           paneId={paneId}
           lines={foldable.lines}
@@ -234,7 +235,7 @@ export default function FilesystemPanelListContent({
           onEntryRenameCancel={onEntryRenameCancel}
         />
       )}
-      {!isLoadingEntries && !error && !isGridView && !isFoldableGridView && <div
+      {!isLoadingEntries && !isGridView && !isFoldableGridView && <div
         className={`${styles.entryRows} ${isDetailsView ? styles.detailsRows : ""}`}
       >
         {isDetailsView && <FilesystemDetailsHeader
