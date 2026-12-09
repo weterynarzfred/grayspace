@@ -204,6 +204,10 @@ fn measure_bytes(path: &Path) -> u64 {
   if !path.is_dir() {
     return fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
   }
+  // The copy refuses such a link. Followed, two in one folder would count about 2^32 paths.
+  if loops_back(path) {
+    return 0;
+  }
   fs::read_dir(path)
     .map(|read_dir| read_dir.flatten().map(|entry| measure_bytes(&entry.path())).sum())
     .unwrap_or(0)
@@ -283,7 +287,7 @@ fn copy_file_with_progress(
 }
 
 /// Copies a link to a folder as the folder it leads to, like Explorer, except one that would copy
-/// the copy into itself.
+/// the copy into itself or a folder into itself.
 pub(super) fn copy_path_recursive(
   source_path: &Path,
   destination_path: &Path,
@@ -296,6 +300,12 @@ pub(super) fn copy_path_recursive(
   if links_into_the_copy(source_path, destination_path) {
     return Err(format!(
       "Cannot copy the link '{}': it leads to a folder that holds the copy.",
+      source_path.display()
+    ));
+  }
+  if loops_back(source_path) {
+    return Err(format!(
+      "Cannot copy the link '{}': it leads back to a folder that holds it.",
       source_path.display()
     ));
   }
@@ -322,6 +332,19 @@ fn links_into_the_copy(source_path: &Path, destination_path: &Path) -> bool {
   let target = fs::canonicalize(source_path);
   let destination_dir = destination_path.parent().map(fs::canonicalize);
   matches!((target, destination_dir), (Ok(target), Some(Ok(dir))) if dir.starts_with(&target))
+}
+
+/// A link to a folder that holds it, as reached through the links before it: copying it would
+/// copy that folder again inside itself, until Windows' limit on links in one path. Each folder on
+/// the way is resolved, since the path as reached names a folder a link led to by the link's name.
+fn loops_back(path: &Path) -> bool {
+  if !is_link(path) {
+    return false;
+  }
+  let Ok(target) = fs::canonicalize(path) else {
+    return false;
+  };
+  path.ancestors().skip(1).any(|folder| fs::canonicalize(folder).is_ok_and(|folder| folder.starts_with(&target)))
 }
 
 /// A folder can't go into itself or what it holds. Nor can a link to one: moved into a folder reached

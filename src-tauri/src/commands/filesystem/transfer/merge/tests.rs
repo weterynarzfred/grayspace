@@ -3,7 +3,7 @@ use super::super::{
   MovePathResult, TransferProgress, TRANSFER_CANCELLED_ERROR,
 };
 #[cfg(target_os = "windows")]
-use super::super::{rename_or_copy, MoveStep};
+use super::super::{measure_bytes, rename_or_copy, MoveStep};
 use super::{merge_move, MergeRecord};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -719,6 +719,67 @@ fn copy_merge_refuses_a_link_to_the_folder_it_merges_into() {
   let error = copied.expect_err("the merge should refuse to follow the link into itself");
   assert!(error.contains(&path_string(link_path)), "the error should name the link: {error}");
   assert_eq!(destination_tree, ["photos/", "photos/keep.txt=keep"]);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn copy_and_its_byte_count_refuse_a_link_that_leads_back_to_a_folder_that_holds_it() {
+  let test_root = unique_test_root("grayspace_copy_link_cycle");
+  create_files(&test_root, &[
+    ("source/photos/a.txt", "a"),
+    ("source/music/b.txt", "b"),
+    ("source/videos/c.txt", "c"),
+    ("source/books/d.txt", "d"),
+    ("source/shelf/e.txt", "e"),
+    ("destination/keep.txt", "keep"),
+  ]);
+  let [photos, music, videos, books, shelf] =
+    ["photos", "music", "videos", "books", "shelf"].map(|name| test_root.join("source").join(name));
+  // photos leads back to itself; music leads to videos, which leads back to music; books leads to
+  // shelf, which leads back to itself, found only once books\to_shelf is resolved.
+  if !create_junction(&photos.join("back"), &photos)
+    || !create_junction(&music.join("to_videos"), &videos)
+    || !create_junction(&videos.join("to_music"), &music)
+    || !create_junction(&books.join("to_shelf"), &shelf)
+    || !create_junction(&shelf.join("self"), &shelf)
+  {
+    eprintln!("skipped: cannot create a junction here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  // Followed each time, such a link copied the folder again inside itself until Windows' limit on
+  // links in one path, 32 times. Counting bytes the same way never ends once there are two.
+  let copy = |source: &Path| {
+    copy_item(source, &test_root.join("destination"), ConflictPolicy::Fail, &mut TransferProgress::silent())
+  };
+  let copied = [copy(&photos), copy(&music), copy(&books)];
+  let measured = [measure_bytes(&photos), measure_bytes(&music), measure_bytes(&books)];
+  let destination_tree = tree(&test_root.join("destination"));
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  let refusal =
+    |link: PathBuf| Err(format!("Cannot copy the link '{}': it leads back to a folder that holds it.", link.display()));
+  assert_eq!(copied, [
+    refusal(photos.join("back")),
+    refusal(music.join("to_videos").join("to_music")),
+    refusal(books.join("to_shelf").join("self")),
+  ]);
+  assert_eq!(measured, [1, 2, 2]);
+  // Like any copy that stops part way, each leaves what it had copied.
+  assert_eq!(destination_tree, [
+    "books/",
+    "books/d.txt=d",
+    "books/to_shelf/",
+    "books/to_shelf/e.txt=e",
+    "keep.txt=keep",
+    "music/",
+    "music/b.txt=b",
+    "music/to_videos/",
+    "music/to_videos/c.txt=c",
+    "photos/",
+    "photos/a.txt=a",
+  ]);
 }
 
 #[test]
