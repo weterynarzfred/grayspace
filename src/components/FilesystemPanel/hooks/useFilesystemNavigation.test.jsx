@@ -1,4 +1,5 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
+import { useLayoutEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import useFilesystemNavigation from "./useFilesystemNavigation";
@@ -146,8 +147,9 @@ function mockRootListing(rootEntries, beforePage) {
 }
 
 // The pane in C:\ with the panel's paging, its rows scrolled to `virtualEndIndex`: the panel loads pages
-// until more than 40 rows are listed past that one. `rerender({ virtualEndIndex })` scrolls.
-function renderNavigationScrolledTo(virtualEndIndex) {
+// until more than 40 rows are listed past that one. `rerender({ virtualEndIndex })` scrolls. `onLayout` runs
+// after each render, before that render's effects (a navigation's listing among them).
+function renderNavigationScrolledTo(virtualEndIndex, onLayout = () => {}) {
   return renderHook(({ virtualEndIndex: scrolledTo }) => {
     const navigation = useFilesystemNavigation({ currentDrive: "C:\\", currentPath: "C:\\" }, { tabId, paneId: PANE_ID });
     useFilesystemPanelLoadMore({
@@ -163,6 +165,7 @@ function renderNavigationScrolledTo(virtualEndIndex) {
       treeRowsCount: navigation.entries.length,
       virtualEndIndex: scrolledTo,
     });
+    useLayoutEffect(onLayout);
     return navigation;
   }, { initialProps: { virtualEndIndex } });
 }
@@ -1779,6 +1782,94 @@ describe("useFilesystemNavigation", () => {
 
     await waitFor(() => expect(result.current.entries).toHaveLength(300));
     expect(result.current.error).toBe("");
+  });
+
+  it("pages on, with no error, when a refresh asked for before the folder was listed again fails", async () => {
+    const heldRefresh = createDeferred();
+    let isRefreshHeld = false;
+    let hasRefreshFailed = false;
+    mockRootListing(makeRootEntries(300), async (payload) => {
+      if (isRefreshHeld && payload.refresh) {
+        isRefreshHeld = false;
+        await heldRefresh.promise;
+        hasRefreshFailed = true;
+        throw "The specified network name is no longer available. (os error 64)";
+      }
+    });
+
+    // Scrolled to row 110, the panel lists two pages of the folder's three.
+    const { result } = renderNavigationScrolledTo(110);
+    await waitFor(() => {
+      expect(result.current.entries).toHaveLength(240);
+      expect(filesystemWatchHandler).toBeTypeOf("function");
+    });
+
+    // A change in C:\ starts a refresh, which hangs on a share that has gone, then fails. The pane is navigated
+    // to C:\ again meanwhile, and its listing, answered after the refresh, finds the share back.
+    isRefreshHeld = true;
+    await reportChangeInRoot();
+    await act(async () => {
+      result.current.navigateToPath("C:\\");
+    });
+    await act(async () => {
+      heldRefresh.resolve();
+    });
+    expect(hasRefreshFailed).toBe(true);
+
+    await waitFor(() => expect(result.current.entries).toHaveLength(240));
+    expect(result.current.error).toBe("");
+    expect(result.current.hasMoreEntries).toBe(true);
+  });
+
+  it("pages on, with no error, when a refresh started between a navigation's render and its listing fails", async () => {
+    const heldRefresh = createDeferred();
+    let isRefreshHeld = false;
+    let hasRefreshFailed = false;
+    let isRefreshDueAfterRender = false;
+    mockRootListing(makeRootEntries(300), async (payload) => {
+      if (isRefreshHeld && payload.refresh) {
+        isRefreshHeld = false;
+        await heldRefresh.promise;
+        hasRefreshFailed = true;
+        throw "The specified network name is no longer available. (os error 64)";
+      }
+    });
+
+    // A navigation that isn't a click (typed, or made after an await) runs its effects, its listing among them,
+    // a moment after it renders, and the watcher's debounce can run out in between: the layout effect stands in
+    // for that moment.
+    const { result } = renderNavigationScrolledTo(110, () => {
+      if (!isRefreshDueAfterRender) return;
+      isRefreshDueAfterRender = false;
+      vi.advanceTimersByTime(120);
+    });
+    await waitFor(() => {
+      expect(result.current.entries).toHaveLength(240);
+      expect(filesystemWatchHandler).toBeTypeOf("function");
+    });
+
+    // A change in C:\ starts the watcher's debounce. The refresh it starts hangs on a share that has gone, then
+    // fails; the navigation's listing, answered after it, finds the share back.
+    const watchId = invoke.mock.calls.find(([command]) => command === "filesystem_watch_start")[1].watchId;
+    vi.useFakeTimers();
+    try {
+      await filesystemWatchHandler({ payload: { watchId, changedPath: "C:\\new.txt" } });
+      isRefreshHeld = true;
+      isRefreshDueAfterRender = true;
+      await act(async () => {
+        result.current.navigateToPath("C:\\");
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    await act(async () => {
+      heldRefresh.resolve();
+    });
+    expect(hasRefreshFailed).toBe(true);
+
+    await waitFor(() => expect(result.current.entries).toHaveLength(240));
+    expect(result.current.error).toBe("");
+    expect(result.current.hasMoreEntries).toBe(true);
   });
 
   it("loads additional directory pages on demand", async () => {

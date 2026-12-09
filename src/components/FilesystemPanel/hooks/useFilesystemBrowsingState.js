@@ -262,7 +262,9 @@ export default function useFilesystemBrowsingState({
       setHasMoreEntries(refreshedPage.hasMore);
       setTotalEntriesCount(refreshedPage.totalCount);
     } catch (refreshError) {
-      if (currentPathRef.current !== normalizedPath) return;
+      // A newer listing of the folder, started since, speaks for it now. Set, this error would stay over a
+      // navigation's rows: a navigation clears the error when it starts, and this failure lands after that.
+      if (currentPathRef.current !== normalizedPath || listedOptionsRef.current !== listingOptions) return;
       setError(getNavigationErrorMessage(refreshError, "Failed to refresh folder."));
       // The listing ends at the rows it has until the folder is listed again. The backend keeps no copy of a
       // folder it failed to read, so the next page would come from a fresh read, which needn't continue these
@@ -330,7 +332,9 @@ export default function useFilesystemBrowsingState({
       setTotalEntriesCount(0);
 
       try {
-        listedOptionsRef.current = listingOptionsRef.current;
+        // Its own object: a refresh started between this render and this effect holds the render's, and would
+        // otherwise pass for this listing (its failure would stay over this listing's rows).
+        listedOptionsRef.current = { ...listingOptionsRef.current };
         const firstPage = await listDirectoryPage(currentPath, 0, DIRECTORY_PAGE_SIZE, {
           ...listedOptionsRef.current,
           refresh: true,
