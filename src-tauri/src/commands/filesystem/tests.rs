@@ -369,16 +369,25 @@ fn rename_path_core_rejects_names_windows_would_refuse_or_change() {
   assert_eq!(names, ["notes.txt"], "the file should keep its name");
 }
 
+#[cfg(target_os = "windows")]
 #[test]
 fn rename_path_core_changes_only_the_case_of_a_name() {
   let test_root = unique_test_root("grayspace_rename_case_only");
   fs::create_dir_all(test_root.join("Docs")).expect("should create folder");
+  fs::create_dir_all(test_root.join("νομοσ")).expect("should create folder");
   fs::write(test_root.join("notes.txt"), "hello").expect("should create file");
+  fs::write(test_root.join("README.md"), "read me").expect("should create file");
 
-  // The item itself is no clash: F2 allows adjusting the name, undo and redo don't.
+  // The item itself is no clash, told by Windows' own case rules, which pair a word-final 'σ' with
+  // 'Σ' where to_lowercase doesn't. F2 allows adjusting the name, undo and redo don't.
   let file = rename_path_core(&test_root.join("notes.txt").to_string_lossy(), "Notes.txt", None)
     .map(|result| (result.name, result.adjusted));
   let folder = rename_path_core(&test_root.join("Docs").to_string_lossy(), "DOCS", Some(false))
+    .map(|result| (result.name, result.adjusted));
+  let greek = rename_path_core(&test_root.join("νομοσ").to_string_lossy(), "ΝΟΜΟΣ", None)
+    .map(|result| (result.name, result.adjusted));
+  // Nor when the listing shows the name in an older case, as after another program changed it.
+  let stale = rename_path_core(&test_root.join("readme.md").to_string_lossy(), "Readme.md", None)
     .map(|result| (result.name, result.adjusted));
   let mut names: Vec<String> = fs::read_dir(&test_root)
     .expect("should read temp root")
@@ -389,18 +398,25 @@ fn rename_path_core_changes_only_the_case_of_a_name() {
   names.sort();
   assert_eq!(file, Ok(("Notes.txt".to_string(), false)));
   assert_eq!(folder, Ok(("DOCS".to_string(), false)));
-  assert_eq!(names, ["DOCS", "Notes.txt"]);
+  assert_eq!(greek, Ok(("ΝΟΜΟΣ".to_string(), false)));
+  assert_eq!(stale, Ok(("Readme.md".to_string(), false)));
+  assert_eq!(names, ["DOCS", "Notes.txt", "Readme.md", "ΝΟΜΟΣ"]);
 }
 
-/// The items in `folder`, sorted: "name/" for a folder, "name=contents" for a file. Give it a
-/// verbatim path, so names ending in a dot or a space read back as they are.
+/// The items in `folder`, sorted: "name/" for a folder, "name=contents" for a file, and
+/// "name->target" for a link, with the name of the item it leads to. Give it a verbatim path, so
+/// names ending in a dot or a space read back as they are.
 fn items_in(folder: &Path) -> Vec<String> {
   let mut items: Vec<String> = fs::read_dir(folder)
     .expect("should read folder")
     .map(|entry| {
       let entry = entry.expect("should read entry");
       let name = entry.file_name().to_string_lossy().to_string();
-      if entry.file_type().expect("should read entry type").is_dir() {
+      let file_type = entry.file_type().expect("should read entry type");
+      if file_type.is_symlink() {
+        let target = fs::read_link(entry.path()).expect("should read link");
+        format!("{name}->{}", target.file_name().unwrap_or_default().to_string_lossy())
+      } else if file_type.is_dir() {
         format!("{name}/")
       } else {
         format!("{name}={}", fs::read_to_string(entry.path()).expect("should read file"))
@@ -479,6 +495,173 @@ fn rename_path_core_renames_a_folder_named_only_a_no_break_space_and_not_its_par
 
   assert_eq!(renamed, Ok(parent.join("x").to_string_lossy().to_string()));
   assert_eq!(items, ["x/"]);
+}
+
+#[cfg(target_os = "windows")]
+fn create_junction(link: &Path, target: &Path) -> bool {
+  std::process::Command::new("cmd")
+    .args(["/C", "mklink", "/J"])
+    .arg(link)
+    .arg(target)
+    .output()
+    .is_ok_and(|output| output.status.success())
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn rename_path_core_takes_a_link_and_the_file_it_leads_to_for_two_items() {
+  let test_root = unique_test_root("grayspace_rename_file_link");
+  fs::create_dir_all(&test_root).expect("should create temp root");
+  fs::write(test_root.join("notes.txt"), "notes").expect("should create file");
+  fs::write(test_root.join("report.txt"), "report").expect("should create file");
+  // A link to a file needs Developer Mode or an elevated process.
+  let linked = [("notes link.txt", "notes.txt"), ("report link.txt", "report.txt")]
+    .into_iter()
+    .all(|(link, target)| std::os::windows::fs::symlink_file(test_root.join(target), test_root.join(link)).is_ok());
+  if !linked {
+    eprintln!("skipped: cannot create a link to a file here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  // A link and the file it leads to are two items: either one renamed to the other's name gets a
+  // number, or without adjustment an error. The link's own name in another case is still its own.
+  let rename_to = |name: &str, new_name: &str, allow_adjustment: Option<bool>| {
+    rename_path_core(&test_root.join(name).to_string_lossy(), new_name, allow_adjustment)
+      .map(|result| (result.name, result.adjusted))
+  };
+  let renamed = [
+    rename_to("notes link.txt", "notes.txt", Some(false)),
+    rename_to("notes link.txt", "notes.txt", None),
+    rename_to("report.txt", "report link.txt", None),
+    rename_to("notes.001.txt", "Notes.001.txt", None),
+  ];
+  let items = items_in(&test_root);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert_eq!(renamed, [
+    Err("An item named 'notes.txt' already exists in this folder.".to_string()),
+    Ok(("notes.001.txt".to_string(), true)),
+    Ok(("report link.001.txt".to_string(), true)),
+    Ok(("Notes.001.txt".to_string(), false)),
+  ]);
+  assert_eq!(items, [
+    "Notes.001.txt->notes.txt",
+    "notes.txt=notes",
+    "report link.001.txt=report",
+    "report link.txt->report.txt",
+  ]);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn rename_path_core_takes_a_junction_for_an_item_of_its_own_also_once_its_folder_is_gone() {
+  let test_root = unique_test_root("grayspace_rename_junction");
+  for folder in ["Photos", "Music", "Old"] {
+    fs::create_dir_all(test_root.join(folder)).expect("should create folder");
+  }
+  fs::write(test_root.join("plain.txt"), "plain").expect("should create file");
+  let linked = ["Photos", "Music", "Old"]
+    .into_iter()
+    .all(|folder| create_junction(&test_root.join(format!("{folder} link")), &test_root.join(folder)));
+  if !linked {
+    eprintln!("skipped: cannot create a junction here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+  fs::remove_dir(test_root.join("Old")).expect("should remove folder");
+
+  // A junction that leads nowhere still takes its name, and can be renamed.
+  let rename_to = |name: &str, new_name: &str| {
+    rename_path_core(&test_root.join(name).to_string_lossy(), new_name, None)
+      .map(|result| (result.name, result.adjusted))
+  };
+  let renamed = [
+    rename_to("Photos link", "Photos"),
+    rename_to("Music", "Music link"),
+    rename_to("plain.txt", "Old link"),
+    rename_to("Old link", "Lost link"),
+  ];
+  let items = items_in(&test_root);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert_eq!(renamed, [
+    Ok(("Photos.001".to_string(), true)),
+    Ok(("Music link.001".to_string(), true)),
+    Ok(("Old link.001".to_string(), true)),
+    Ok(("Lost link".to_string(), false)),
+  ]);
+  assert_eq!(items, [
+    "Lost link->Old",
+    "Music link->Music",
+    "Music link.001/",
+    "Old link.001=plain",
+    "Photos.001->Photos",
+    "Photos/",
+  ]);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn rename_path_core_numbers_a_name_another_item_has_in_a_folder_that_tells_case_apart() {
+  let test_root = unique_test_root("grayspace_rename_case_sensitive");
+  fs::create_dir_all(&test_root).expect("should create temp root");
+  // A folder can be set to tell case apart, as WSL does for the folders it makes on a drive mounted
+  // with case=dir.
+  let is_case_sensitive = std::process::Command::new("fsutil")
+    .args(["file", "setCaseSensitiveInfo"])
+    .arg(&test_root)
+    .arg("enable")
+    .output()
+    .is_ok_and(|output| output.status.success());
+  if !is_case_sensitive {
+    eprintln!("skipped: cannot make a folder tell case apart here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+  fs::write(test_root.join("notes.txt"), "lower").expect("should create file");
+  fs::write(test_root.join("Notes.txt"), "upper").expect("should create file");
+
+  let renamed = rename_path_core(&test_root.join("notes.txt").to_string_lossy(), "Notes.txt", None)
+    .map(|result| (result.name, result.adjusted));
+  let items = items_in(&test_root);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert_eq!(renamed, Ok(("Notes.001.txt".to_string(), true)));
+  assert_eq!(items, ["Notes.001.txt=lower", "Notes.txt=upper"]);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn rename_path_core_takes_another_hard_link_to_the_same_file_for_another_item() {
+  let test_root = unique_test_root("grayspace_rename_hard_link");
+  fs::create_dir_all(&test_root).expect("should create temp root");
+  fs::write(test_root.join("a.txt"), "shared").expect("should create file");
+  fs::hard_link(test_root.join("a.txt"), test_root.join("b.txt")).expect("should create hard link");
+  fs::write(test_root.join("\u{212A}.txt"), "kelvin").expect("should create file");
+  fs::hard_link(test_root.join("\u{212A}.txt"), test_root.join("K.txt")).expect("should create hard link");
+
+  // Another hard link to the same file is an item of its own. The move alone wouldn't refuse its
+  // name: NTFS moves onto it and drops the name moved. Windows tells the Kelvin sign apart from
+  // 'K', though to_lowercase pairs them.
+  let rename_to = |name: &str, new_name: &str, allow_adjustment: Option<bool>| {
+    rename_path_core(&test_root.join(name).to_string_lossy(), new_name, allow_adjustment)
+      .map(|result| (result.name, result.adjusted))
+  };
+  let renamed = [
+    rename_to("a.txt", "b.txt", Some(false)),
+    rename_to("a.txt", "b.txt", None),
+    rename_to("\u{212A}.txt", "K.txt", None),
+  ];
+  let items = items_in(&test_root);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert_eq!(renamed, [
+    Err("An item named 'b.txt' already exists in this folder.".to_string()),
+    Ok(("b.001.txt".to_string(), true)),
+    Ok(("K.001.txt".to_string(), true)),
+  ]);
+  assert_eq!(items, ["K.001.txt=kelvin", "K.txt=kelvin", "b.001.txt=shared", "b.txt=shared"]);
 }
 
 #[test]

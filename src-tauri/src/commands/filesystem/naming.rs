@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -122,30 +123,85 @@ fn build_next_collision_name(name: &str) -> String {
   format!("{base_name}.001{extension_suffix}")
 }
 
-pub(super) fn path_conflicts_with_existing(candidate_path: &Path, source_canonical_path: &Path) -> bool {
-  if !candidate_path.exists() {
-    return false;
-  }
+/// The name stored for the item at `path`, found the way its folder matches names (regardless of
+/// case, unless the folder is set to tell case apart) and without following a link. None when
+/// nothing is there. FindFirstFileW takes the name as a pattern, but no name looked up here can
+/// hold a wildcard: invalid_name_reason refuses them.
+#[cfg(target_os = "windows")]
+fn stored_name(path: &Path) -> Option<OsString> {
+  use std::os::windows::ffi::{OsStrExt, OsStringExt};
+  use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+  use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
 
-  match fs::canonicalize(candidate_path) {
-    Ok(candidate_canonical_path) => candidate_canonical_path != source_canonical_path,
-    Err(_) => true,
+  let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+  let mut found: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+  let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut found) };
+  if handle == INVALID_HANDLE_VALUE {
+    return None;
   }
+  unsafe { FindClose(handle) };
+  let length = found.cFileName.iter().position(|&unit| unit == 0).unwrap_or(found.cFileName.len());
+  Some(OsString::from_wide(&found.cFileName[..length]))
+}
+
+/// The name as looked up, which is the stored one where folders tell case apart, as on Linux. Where
+/// they don't (macOS's default volumes), an item's own name in another case counts as another's.
+#[cfg(not(target_os = "windows"))]
+fn stored_name(path: &Path) -> Option<OsString> {
+  fs::symlink_metadata(path).ok().and(path.file_name().map(OsString::from))
+}
+
+/// Whether an item other than the one at `source_path` is at `candidate_path`, both in one folder,
+/// told by the names stored for them, not the names in the paths: a listing from before another
+/// program changed a name's case still shows the old case. A link is an item of its own, also one
+/// that leads nowhere, and so is another hard link to the same file, while the item's own name in
+/// another case is no clash. Folding case in Rust instead would miss the folder's own rules:
+/// to_lowercase pairs the Kelvin sign with 'k', and keeps a word-final 'σ' apart from 'Σ'.
+pub(super) fn path_conflicts_with_existing(candidate_path: &Path, source_path: &Path) -> bool {
+  let found = stored_name(candidate_path);
+  found.is_some() && found != stored_name(source_path)
 }
 
 pub(super) fn resolve_non_conflicting_name(
   parent_path: &Path,
   requested_name: &str,
-  source_canonical_path: &Path,
+  source_path: &Path,
 ) -> String {
   let mut candidate_name = requested_name.to_string();
   loop {
     let candidate_path = parent_path.join(&candidate_name);
-    if !path_conflicts_with_existing(&candidate_path, source_canonical_path) {
+    if !path_conflicts_with_existing(&candidate_path, source_path) {
       return candidate_name;
     }
     candidate_name = build_next_collision_name(&candidate_name);
   }
+}
+
+/// fs::rename replaces an item already at `to`; here one there, even a dangling link, makes the
+/// move fail instead. Another hard link to the same file doesn't: NTFS moves onto it, and the name
+/// at `from` is gone.
+#[cfg(target_os = "windows")]
+pub(super) fn move_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
+  use std::os::windows::ffi::OsStrExt;
+  use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+  let wide = |path: &Path| path.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+  let (from_wide, to_wide) = (wide(from), wide(to));
+  // No MOVEFILE_REPLACE_EXISTING, and no MOVEFILE_COPY_ALLOWED: both paths are in one folder.
+  if unsafe { MoveFileExW(from_wide.as_ptr(), to_wide.as_ptr(), 0) } == 0 {
+    return Err(io::Error::last_os_error());
+  }
+  Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(super) fn move_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
+  // A missing item is reported before a taken name, as MoveFileExW does.
+  fs::symlink_metadata(from)?;
+  if fs::symlink_metadata(to).is_ok() {
+    return Err(io::ErrorKind::AlreadyExists.into());
+  }
+  fs::rename(from, to)
 }
 
 pub(super) fn resolve_non_conflicting_create_name(parent_path: &Path, requested_name: &str) -> String {

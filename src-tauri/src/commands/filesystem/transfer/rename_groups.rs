@@ -1,4 +1,4 @@
-use super::super::naming::{canonical_folder, invalid_name_reason};
+use super::super::naming::{canonical_folder, invalid_name_reason, move_without_replacing};
 use super::super::watcher::{
   remap_path_prefix, resume_watchers, retry_while_handles_close, suspend_watchers, FilesystemWatchState,
 };
@@ -226,32 +226,6 @@ fn is_gone(error: &io::Error, path: &Path) -> bool {
   error.kind() == io::ErrorKind::NotFound
     && !matches!(error.raw_os_error(), Some(53 | 67))
     && path.ancestors().skip(1).any(|folder| fs::metadata(folder).is_ok())
-}
-
-/// fs::rename replaces an item already at `to`; here one there, even a dangling link, makes the
-/// move fail instead.
-#[cfg(target_os = "windows")]
-fn move_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
-  use std::os::windows::ffi::OsStrExt;
-  use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-
-  let wide = |path: &Path| path.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
-  let (from_wide, to_wide) = (wide(from), wide(to));
-  // No MOVEFILE_REPLACE_EXISTING, and no MOVEFILE_COPY_ALLOWED: both paths are in one folder.
-  if unsafe { MoveFileExW(from_wide.as_ptr(), to_wide.as_ptr(), 0) } == 0 {
-    return Err(io::Error::last_os_error());
-  }
-  Ok(())
-}
-
-#[cfg(not(target_os = "windows"))]
-fn move_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
-  // A missing item is reported before a taken name, as MoveFileExW does.
-  fs::symlink_metadata(from)?;
-  if fs::symlink_metadata(to).is_ok() {
-    return Err(io::ErrorKind::AlreadyExists.into());
-  }
-  fs::rename(from, to)
 }
 
 /// The time keeps it apart from a name an earlier run may have left behind.

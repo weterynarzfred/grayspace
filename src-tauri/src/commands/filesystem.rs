@@ -40,8 +40,8 @@ pub use watcher::{
   FilesystemWatchState,
 };
 use naming::{
-  canonical_folder, invalid_name_reason, path_conflicts_with_existing, resolve_non_conflicting_create_name,
-  resolve_non_conflicting_name, verbatim_path,
+  canonical_folder, invalid_name_reason, move_without_replacing, path_conflicts_with_existing,
+  resolve_non_conflicting_create_name, resolve_non_conflicting_name, verbatim_path,
 };
 use watcher::{remap_path_prefix, resume_watchers, retry_while_handles_close, suspend_watchers};
 
@@ -250,16 +250,16 @@ fn rename_path_core(
     return Err(reason);
   }
 
-  // The path as listed, untrimmed: 'foo.' and 'foo ' are not 'foo'.
+  // The path as listed, untrimmed: 'foo.' and 'foo ' are not 'foo'. A link is renamed itself, also
+  // one that leads nowhere.
   let source_path = verbatim_path(Path::new(path))
     .ok()
-    .filter(|source_path| source_path.exists())
+    .filter(|source_path| fs::symlink_metadata(source_path).is_ok())
     .ok_or_else(|| "The source path does not exist.".to_string())?;
 
   let parent_path = source_path
     .parent()
     .ok_or_else(|| "Failed to resolve parent folder for this path.".to_string())?;
-  let source_canonical_path = fs::canonicalize(&source_path).map_err(|error| error.to_string())?;
 
   let source_name = source_path
     .file_name()
@@ -276,10 +276,10 @@ fn rename_path_core(
   }
 
   let resolved_name = if should_allow_adjustment {
-    resolve_non_conflicting_name(parent_path, normalized_name, &source_canonical_path)
+    resolve_non_conflicting_name(parent_path, normalized_name, &source_path)
   } else {
     let candidate_path = parent_path.join(normalized_name);
-    if path_conflicts_with_existing(&candidate_path, &source_canonical_path) {
+    if path_conflicts_with_existing(&candidate_path, &source_path) {
       return Err(format!(
         "An item named '{}' already exists in this folder.",
         normalized_name
@@ -289,8 +289,9 @@ fn rename_path_core(
   };
   let destination_path = parent_path.join(&resolved_name);
 
+  // Not fs::rename: it would replace an item made at the name since the check.
   if destination_path != source_path {
-    retry_while_handles_close(|| fs::rename(&source_path, &destination_path))
+    retry_while_handles_close(|| move_without_replacing(&source_path, &destination_path))
       .map_err(|error| error.to_string())?;
   }
 
