@@ -97,8 +97,9 @@ export default function useFilesystemBrowsingState({
   const historyStackRef = useRef([initialLocation]);
   const historyIndexRef = useRef(0);
   // Sort, filter and hidden-entry visibility wanted now vs. the ones behind the entries on screen.
-  // A load replaces `listedOptionsRef`, so slower responses from an older listing can be
-  // recognised and dropped.
+  // Each listing, a navigation's or a refresh's, stores its own copy in `listedOptionsRef`, so slower
+  // responses from an older listing can be recognised and dropped: two listings started in one render
+  // would otherwise share that render's object and pass for each other.
   const listingOptionsRef = useRef({ sortKey, sortDescending, filter, showHidden });
   const listedOptionsRef = useRef(listingOptionsRef.current);
   const {
@@ -243,7 +244,7 @@ export default function useFilesystemBrowsingState({
       return;
     }
 
-    const listingOptions = listingOptionsRef.current;
+    const listingOptions = { ...listingOptionsRef.current };
     if (normalizedPath === currentPathRef.current) listedOptionsRef.current = listingOptions;
     const targetCount = Math.max(
       DIRECTORY_PAGE_SIZE,
@@ -273,6 +274,9 @@ export default function useFilesystemBrowsingState({
       // would be asked for again and again.
       setHasMoreEntries(false);
       setTotalEntriesCount(entriesRef.current.length);
+      // The next page may already be on its way, asked for during this refresh. A new object marks the
+      // listing it continues as replaced, so it's dropped when it lands.
+      listedOptionsRef.current = { ...listingOptions };
     }
   }, [applyLoadedEntries, loadEntriesUpToCount, refreshSearchResults]);
 
@@ -332,8 +336,6 @@ export default function useFilesystemBrowsingState({
       setTotalEntriesCount(0);
 
       try {
-        // Its own object: a refresh started between this render and this effect holds the render's, and would
-        // otherwise pass for this listing (its failure would stay over this listing's rows).
         listedOptionsRef.current = { ...listingOptionsRef.current };
         const firstPage = await listDirectoryPage(currentPath, 0, DIRECTORY_PAGE_SIZE, {
           ...listedOptionsRef.current,

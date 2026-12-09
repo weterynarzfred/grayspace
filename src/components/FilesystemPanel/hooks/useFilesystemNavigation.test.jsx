@@ -1872,6 +1872,101 @@ describe("useFilesystemNavigation", () => {
     expect(result.current.hasMoreEntries).toBe(true);
   });
 
+  it("drops a page asked for while a refresh was on its way, once the refresh fails", async () => {
+    const reason = "The specified network name is no longer available. (os error 64)";
+    const heldRefresh = createDeferred();
+    let isRefreshHeld = false;
+    mockRootListing(makeRootEntries(600), async (payload) => {
+      if (isRefreshHeld && payload.refresh) {
+        isRefreshHeld = false;
+        await heldRefresh.promise;
+        throw reason;
+      }
+    });
+
+    // Scrolled to row 110, the panel lists two pages of the folder's five.
+    const { result, rerender } = renderNavigationScrolledTo(110);
+    await waitFor(() => {
+      expect(result.current.entries).toHaveLength(240);
+      expect(filesystemWatchHandler).toBeTypeOf("function");
+    });
+
+    // A change in C:\ starts a refresh, which hangs on a share that has gone. The view scrolls to the end
+    // meanwhile, and the panel asks for the next page, which waits behind the refresh.
+    isRefreshHeld = true;
+    await reportChangeInRoot();
+    rerender({ virtualEndIndex: 220 });
+    await waitFor(() => expect(result.current.isLoadingMoreEntries).toBe(true));
+    expect(pageRequestsAt(240)).toHaveLength(1);
+
+    // The refresh fails. The page, answered after it, comes from a fresh read of the folder (the share is
+    // back), which needn't continue the rows on screen.
+    await act(async () => {
+      heldRefresh.resolve();
+    });
+
+    await waitFor(() => expect(result.current.isLoadingMoreEntries).toBe(false));
+    expect(result.current.entries).toHaveLength(240);
+    expect(result.current.error).toBe(reason);
+    expect(result.current.hasMoreEntries).toBe(false);
+    expect(result.current.totalEntriesCount).toBe(240);
+  });
+
+  it("shows the rows of a refresh asked for in the same render as a re-filter that fails, with no error", async () => {
+    const rootEntries = makeRootEntries(300);
+    const heldRefilter = createDeferred();
+    const heldRefresh = createDeferred();
+    let hasRefilterFailed = false;
+    let isRefreshHeld = false;
+    mockRootListing(rootEntries, async (payload) => {
+      if (payload.filter === "f" && !payload.refresh && !hasRefilterFailed) {
+        await heldRefilter.promise;
+        hasRefilterFailed = true;
+        throw "The specified network name is no longer available. (os error 64)";
+      }
+      if (isRefreshHeld && payload.refresh) {
+        isRefreshHeld = false;
+        await heldRefresh.promise;
+      }
+    });
+
+    // Scrolled to row 110, the panel lists two pages of the folder's three.
+    const { result } = renderNavigationScrolledTo(110);
+    await waitFor(() => {
+      expect(result.current.entries).toHaveLength(240);
+      expect(filesystemWatchHandler).toBeTypeOf("function");
+    });
+
+    // The view is filtered, and a change in C:\ has the watcher's refresh asked for before the pane renders
+    // again, so both listings start from the options of one render. Another pane's failed read dropped C:\'s
+    // cached listing, so the re-filter reads the folder afresh, over a share that has just gone, and fails;
+    // the refresh, answered after it, finds the share back, and the new file.
+    rootEntries.unshift({ name: "af.txt", path: "C:\\af.txt", is_dir: false });
+    isRefreshHeld = true;
+    act(() => {
+      result.current.setFilter("f");
+    });
+    await reportChangeInRoot();
+    await act(async () => {
+      heldRefilter.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(hasRefilterFailed).toBe(true);
+
+    // The refresh, still on its way, speaks for the folder: the re-filter's failure shows nothing.
+    expect(result.current.error).toBe("");
+    expect(result.current.hasMoreEntries).toBe(true);
+
+    await act(async () => {
+      heldRefresh.resolve();
+    });
+    await waitFor(() => expect(result.current.entries[0].path).toBe("C:\\af.txt"));
+    expect(result.current.entries).toHaveLength(240);
+    expect(result.current.error).toBe("");
+    expect(result.current.hasMoreEntries).toBe(true);
+    expect(result.current.totalEntriesCount).toBe(301);
+  });
+
   it("loads additional directory pages on demand", async () => {
     const pagedEntries = [
       { name: "a.txt", path: "C:\\a.txt", is_dir: false },
