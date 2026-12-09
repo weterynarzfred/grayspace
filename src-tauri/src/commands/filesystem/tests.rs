@@ -5,6 +5,8 @@ use super::watcher::{
 };
 use super::listing::{build_directory_page, filter_entries, read_sorted_directory_entries, ListingSort};
 use super::naming::invalid_name_reason;
+#[cfg(target_os = "windows")]
+use super::filesystem_existing_paths;
 use super::{
   create_folder, create_text_file, filesystem_get_properties, filesystem_resolve_workspace_folders,
   list_directory, parent_path, rename_path_core,
@@ -737,6 +739,92 @@ fn create_folder_adjusts_colliding_name() {
   assert!(test_root.join("New folder.001").is_dir(), "adjusted folder should exist");
 
   fs::remove_dir_all(&test_root).expect("should clean up temp root");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn create_folder_takes_a_link_that_leads_nowhere_for_an_item_of_its_own() {
+  let test_root = unique_test_root("grayspace_create_folder_over_a_dangling_link");
+  fs::create_dir_all(test_root.join("gone")).expect("should create folder");
+  let linked = create_junction(&test_root.join("New folder"), &test_root.join("gone"));
+  fs::remove_dir(test_root.join("gone")).expect("should remove the junction's folder");
+  if !linked {
+    eprintln!("skipped: cannot create a junction here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  // Taken for what it leads to, the link counted as no item, and the new folder failed on it.
+  let parent = test_root.to_string_lossy().to_string();
+  let created = [create_folder(&parent, "New folder", None), create_folder(&parent, "New folder", Some(false))]
+    .map(|result| result.map(|result| (result.name, result.adjusted)));
+  let items = items_in(&test_root);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert_eq!(created, [
+    Ok(("New folder.001".to_string(), true)),
+    Err("An item named 'New folder' already exists in this folder.".to_string()),
+  ]);
+  assert_eq!(items, ["New folder->gone", "New folder.001/"]);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn create_text_file_never_writes_through_a_link_that_leads_nowhere() {
+  let test_root = unique_test_root("grayspace_create_file_over_a_dangling_link");
+  fs::create_dir_all(test_root.join("elsewhere")).expect("should create folder");
+  // A link to a file needs Developer Mode or an elevated process.
+  let target = test_root.join("elsewhere").join("notes.txt");
+  if std::os::windows::fs::symlink_file(target, test_root.join("notes.txt")).is_err() {
+    eprintln!("skipped: cannot create a symlink here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  // Taken for what it leads to, the link counted as no item, and the new file was made where it
+  // leads.
+  let parent = test_root.to_string_lossy().to_string();
+  let created = [create_text_file(&parent, "notes.txt", None), create_text_file(&parent, "notes.txt", Some(false))]
+    .map(|result| result.map(|result| (result.name, result.adjusted)));
+  let items = items_in(&test_root);
+  let elsewhere = items_in(&test_root.join("elsewhere"));
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert_eq!(created, [
+    Ok(("notes.001.txt".to_string(), true)),
+    Err("An item named 'notes.txt' already exists in this folder.".to_string()),
+  ]);
+  assert_eq!(items, ["elsewhere/", "notes.001.txt=", "notes.txt->notes.txt"]);
+  assert!(elsewhere.is_empty(), "nothing should be made where the link leads: {elsewhere:?}");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn properties_and_the_search_refresh_find_a_link_that_leads_nowhere() {
+  let test_root = unique_test_root("grayspace_dangling_link_details");
+  fs::create_dir_all(test_root.join("gone")).expect("should create folder");
+  fs::create_dir_all(test_root.join("music")).expect("should create folder");
+  let (link_path, live_link_path) = (test_root.join("photos"), test_root.join("songs"));
+  let linked = create_junction(&link_path, &test_root.join("gone"))
+    && create_junction(&live_link_path, &test_root.join("music"));
+  fs::remove_dir(test_root.join("gone")).expect("should remove the junction's folder");
+  if !linked {
+    eprintln!("skipped: cannot create a junction here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  // Looked up through the link, it seemed not to be there, though the listing shows it. It is
+  // described as the listing describes it, while a link that leads somewhere is described by what
+  // it leads to.
+  let [link, live_link] = [&link_path, &live_link_path].map(|path| path.to_string_lossy().to_string());
+  let properties = [&link, &live_link]
+    .map(|path| filesystem_get_properties(path).map(|properties| (properties.entry_type, properties.size_bytes)));
+  let existing = filesystem_existing_paths(vec![link.clone(), test_root.join("gone").to_string_lossy().to_string()]);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert_eq!(properties, [Ok(("File".to_string(), Some(0))), Ok(("Folder".to_string(), None))]);
+  assert_eq!(existing, [link]);
 }
 
 #[test]

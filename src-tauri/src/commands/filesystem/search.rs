@@ -228,9 +228,10 @@ pub fn filesystem_search_cancel(state: State<FilesystemSearchState>, search_id: 
 }
 
 /// Lets search results drop entries that were deleted or moved away since the search ran.
+/// symlink_metadata, unlike exists(), keeps a link that leads nowhere.
 #[tauri::command]
 pub fn filesystem_existing_paths(paths: Vec<String>) -> Vec<String> {
-  paths.into_iter().filter(|path| Path::new(path).exists()).collect()
+  paths.into_iter().filter(|path| fs::symlink_metadata(path).is_ok()).collect()
 }
 
 pub fn handle_search_window_destroyed(state: &FilesystemSearchState, window_label: &str) {

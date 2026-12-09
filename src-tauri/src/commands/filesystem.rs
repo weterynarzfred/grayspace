@@ -125,8 +125,8 @@ fn create_path_core(
   let resolved_name = if should_allow_adjustment {
     resolve_non_conflicting_create_name(&parent_path, normalized_name)
   } else {
-    let candidate_path = parent_path.join(normalized_name);
-    if candidate_path.exists() {
+    // symlink_metadata, unlike exists(), finds a link that leads nowhere.
+    if fs::symlink_metadata(parent_path.join(normalized_name)).is_ok() {
       return Err(format!(
         "An item named '{}' already exists in this folder.",
         normalized_name
@@ -139,7 +139,9 @@ fn create_path_core(
   if should_create_directory {
     fs::create_dir(&destination_path).map_err(|error| error.to_string())?;
   } else {
-    fs::write(&destination_path, "").map_err(|error| error.to_string())?;
+    // Unlike fs::write, create_new fails on an item made there meanwhile, and doesn't follow a link
+    // to make the file where it leads.
+    fs::File::create_new(&destination_path).map_err(|error| error.to_string())?;
   }
 
   // In the form the frontend sent, not the verbatim one, so it matches the listed paths.
@@ -203,11 +205,10 @@ pub fn filesystem_get_properties(path: &str) -> Result<FsPathProperties, String>
   }
 
   let target_path = PathBuf::from(normalized_path);
-  if !target_path.exists() {
-    return Err(format!("The path '{}' does not exist.", normalized_path));
-  }
-
-  let metadata = fs::metadata(&target_path).map_err(|error| error.to_string())?;
+  // A link that leads nowhere is described as itself, as its listing does.
+  let metadata = fs::metadata(&target_path)
+    .or_else(|_| fs::symlink_metadata(&target_path))
+    .map_err(|_| format!("The path '{}' does not exist.", normalized_path))?;
   let is_dir = metadata.is_dir();
 
   Ok(FsPathProperties {
