@@ -617,6 +617,76 @@ fn move_merge_neither_follows_a_junction_nor_puts_it_in_the_place_of_a_folder() 
   assert!(moved.merge.expect("the move should report its merge").moved_items.is_empty());
 }
 
+/// The error a copy or move with Replace stops with, if any; a move that merges reports it in its result.
+#[cfg(target_os = "windows")]
+fn transfer_replacing_error(source_path: &Path, destination_dir: &Path, is_copy: bool) -> Option<String> {
+  if is_copy {
+    copy_replacing_or_error(source_path, destination_dir).err()
+  } else {
+    move_replacing(source_path, destination_dir).error
+  }
+}
+
+// These tests check the destination without tree(), which panics on a link that leads to itself and
+// would skip the cleanup.
+#[cfg(target_os = "windows")]
+#[test]
+fn a_merge_never_puts_a_file_link_in_the_place_of_the_file_it_leads_to() {
+  for is_copy in [false, true] {
+    let test_root = unique_test_root("grayspace_merge_file_link_to_itself");
+    create_files(&test_root, &[("destination/docs/notes.txt", "notes")]);
+    fs::create_dir_all(under(&test_root, "source/docs")).expect("should create source folder");
+    let (source_link, destination_file) =
+      (under(&test_root, "source/docs/notes.txt"), under(&test_root, "destination/docs/notes.txt"));
+    // A link to a file needs Developer Mode or an elevated process.
+    if std::os::windows::fs::symlink_file(&destination_file, &source_link).is_err() {
+      eprintln!("skipped: cannot create a symlink here");
+      fs::remove_dir_all(&test_root).expect("should clean up temp root");
+      return;
+    }
+
+    let error = transfer_replacing_error(&under(&test_root, "source/docs"), &test_root.join("destination"), is_copy);
+    let source_is_link = is_link(&source_link);
+    let destination_file_is = (is_link(&destination_file), fs::read_to_string(&destination_file).ok());
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+    // Moved, the link would lead to itself, leaving the file only in the Recycle Bin; copied, the file
+    // would be replaced with a copy of itself.
+    assert_eq!(error, Some(format!("Cannot replace '{}' with a link to it.", destination_file.display())));
+    assert!(source_is_link, "the link should stay where it was");
+    assert_eq!(destination_file_is, (false, Some("notes".to_string())), "the file should stay as it was");
+  }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_merge_never_puts_a_junction_in_the_place_of_the_junction_it_leads_to() {
+  for is_copy in [false, true] {
+    let test_root = unique_test_root("grayspace_merge_junction_to_itself");
+    for folder in ["elsewhere", "source/docs", "destination/docs"] {
+      fs::create_dir_all(under(&test_root, folder)).expect("should create folders");
+    }
+    let (source_link, destination_link) =
+      (under(&test_root, "source/docs/photos"), under(&test_root, "destination/docs/photos"));
+    if !create_junction(&destination_link, &test_root.join("elsewhere"))
+      || !create_junction(&source_link, &destination_link)
+    {
+      eprintln!("skipped: cannot create a junction here");
+      fs::remove_dir_all(&test_root).expect("should clean up temp root");
+      return;
+    }
+
+    let error = transfer_replacing_error(&under(&test_root, "source/docs"), &test_root.join("destination"), is_copy);
+    let are_links = [is_link(&source_link), is_link(&destination_link)];
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+    // Moved, the link would lead to itself and the junction it took the place of would be in the
+    // Recycle Bin; copied, a copy of 'elsewhere' would take that junction's place.
+    assert_eq!(error, Some(format!("Cannot replace '{}' with a link to it.", destination_link.display())));
+    assert_eq!(are_links, [true, true], "both links should stay where they were");
+  }
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 fn a_merge_across_drives_copies_a_linked_folder_and_leaves_what_it_leads_to_alone() {

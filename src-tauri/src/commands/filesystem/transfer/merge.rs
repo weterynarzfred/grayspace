@@ -1,5 +1,5 @@
 use super::replace::{replace_item, Transfer};
-use super::{copy_path_recursive, is_real_dir, move_whole, path_error, MoveStep, TransferProgress};
+use super::{copy_path_recursive, is_real_dir, leads_through, move_whole, path_error, MoveStep, TransferProgress};
 use serde::Serialize;
 use std::fs;
 use std::path::Path;
@@ -86,7 +86,8 @@ pub(super) fn merge_move(
 
 /// Puts a child that does not merge in the place of the item with its name (see `replace_item`).
 /// The user chose Replace for the top-level item only, so inside a merge a file or link never
-/// takes the place of a real folder, which would send everything in it to the Recycle Bin.
+/// takes the place of a real folder, which would send everything in it to the Recycle Bin. Nor,
+/// as for the top-level item, does a link take the place of the item it leads to or through.
 fn replace_child(
   source_path: &Path,
   destination_path: &Path,
@@ -95,6 +96,9 @@ fn replace_child(
 ) -> Result<(), String> {
   if is_real_dir(destination_path) {
     return Err(format!("Cannot replace the folder '{}' with a file or link.", destination_path.display()));
+  }
+  if leads_through(source_path, destination_path) {
+    return Err(format!("Cannot replace '{}' with a link to it.", destination_path.display()));
   }
   replace_item(source_path, destination_path, transfer, progress)
 }
