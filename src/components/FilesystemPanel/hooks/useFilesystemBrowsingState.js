@@ -122,6 +122,9 @@ export default function useFilesystemBrowsingState({
   // The listing only speaks for the listed folder's own entries: a selection inside an opened
   // subfolder stays.
   const applyLoadedEntries = useCallback((nextEntries, listedPath) => {
+    // Set now, not at the next render: until then, the last render's effects and scroll handler can still
+    // ask for a page, and would take its offset from the rows replaced.
+    entriesRef.current = nextEntries;
     setEntries(nextEntries);
     const listedEntryPathSet = new Set(nextEntries.map((entry) => entry.path));
     keepSelectionWhere((path) => (
@@ -274,10 +277,13 @@ export default function useFilesystemBrowsingState({
       // would be asked for again and again.
       setHasMoreEntries(false);
       setTotalEntriesCount(entriesRef.current.length);
-      // The next page may already be on its way, asked for during this refresh. A new object marks the
-      // listing it continues as replaced, so it's dropped when it lands.
-      listedOptionsRef.current = { ...listingOptions };
     }
+    // Reached only when this refresh's result was taken. A page asked for while the refresh was on its way
+    // starts where the rows on screen then ended: after a success, the rows on screen may end sooner (a
+    // refresh lists again only as many rows as were on screen when it started, at most
+    // MAX_REFRESH_ENTRY_COUNT), and after a failure, the page comes from a fresh read. A new object marks the
+    // listing the page continues as replaced, so it's dropped when it lands.
+    listedOptionsRef.current = { ...listingOptions };
   }, [applyLoadedEntries, loadEntriesUpToCount, refreshSearchResults]);
 
   const handleWatcherError = useCallback((watchError, watchedPath) => {

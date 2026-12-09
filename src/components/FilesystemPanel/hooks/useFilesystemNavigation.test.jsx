@@ -147,8 +147,8 @@ function mockRootListing(rootEntries, beforePage) {
 }
 
 // The pane in C:\ with the panel's paging, its rows scrolled to `virtualEndIndex`: the panel loads pages
-// until more than 40 rows are listed past that one. `rerender({ virtualEndIndex })` scrolls. `onLayout` runs
-// after each render, before that render's effects (a navigation's listing among them).
+// until more than 40 rows are listed past that one. `rerender({ virtualEndIndex })` scrolls. `onLayout(navigation)`
+// runs after each render, before that render's effects (a navigation's listing and the panel's paging among them).
 function renderNavigationScrolledTo(virtualEndIndex, onLayout = () => {}) {
   return renderHook(({ virtualEndIndex: scrolledTo }) => {
     const navigation = useFilesystemNavigation({ currentDrive: "C:\\", currentPath: "C:\\" }, { tabId, paneId: PANE_ID });
@@ -165,7 +165,7 @@ function renderNavigationScrolledTo(virtualEndIndex, onLayout = () => {}) {
       treeRowsCount: navigation.entries.length,
       virtualEndIndex: scrolledTo,
     });
-    useLayoutEffect(onLayout);
+    useLayoutEffect(() => onLayout(navigation));
     return navigation;
   }, { initialProps: { virtualEndIndex } });
 }
@@ -1965,6 +1965,126 @@ describe("useFilesystemNavigation", () => {
     expect(result.current.error).toBe("");
     expect(result.current.hasMoreEntries).toBe(true);
     expect(result.current.totalEntriesCount).toBe(301);
+  });
+
+  it("drops a page asked for while a refresh was on its way, and pages on from the refreshed rows", async () => {
+    const heldLastPage = createDeferred();
+    let isLastPageHeld = false;
+    mockRootListing(makeRootEntries(1000), async (payload) => {
+      if (isLastPageHeld && payload.offset === 240) {
+        isLastPageHeld = false;
+        await heldLastPage.promise;
+      }
+    });
+
+    // Scrolled to row 400, the panel lists four pages.
+    const { result, rerender } = renderNavigationScrolledTo(400);
+    await waitFor(() => {
+      expect(result.current.entries).toHaveLength(480);
+      expect(filesystemWatchHandler).toBeTypeOf("function");
+    });
+
+    // A change in C:\ starts a refresh, which lists the first 360 rows again, in three pages. While its last
+    // page is on its way, the view scrolls to the end, and the panel asks for the page after the 480 rows on
+    // screen, which the refresh is about to cut to 360.
+    isLastPageHeld = true;
+    await reportChangeInRoot();
+    await waitFor(() => expect(pageRequestsAt(240)).toHaveLength(2));
+    rerender({ virtualEndIndex: 470 });
+    await waitFor(() => expect(result.current.isLoadingMoreEntries).toBe(true));
+    expect(pageRequestsAt(480)).toHaveLength(1);
+    // Released outside act, which waits until no work is left: a page asked for again and again would hold it
+    // until the test times out.
+    heldLastPage.resolve();
+
+    await waitFor(() => expect(result.current.entries).toHaveLength(600));
+    expect(result.current.entries.map((entry) => entry.name)).toEqual(makeRootEntries(600).map((entry) => entry.name));
+    expect(pageRequestsAt(480)).toHaveLength(2);
+  });
+
+  it("drops a page asked for while a refresh was on its way, after rows the refresh doesn't list again", async () => {
+    const heldRead = createDeferred();
+    const heldLastPage = createDeferred();
+    let step = "listing";
+    mockRootListing(makeRootEntries(1000), async (payload) => {
+      if (step === "refreshing" && payload.refresh) {
+        step = "reading";
+        await heldRead.promise;
+      } else if (step === "reading" && payload.offset === 120) {
+        step = "lastPageHeld";
+        await heldLastPage.promise;
+      }
+    });
+
+    // Scrolled to row 110, the panel lists two pages.
+    const { result, rerender } = renderNavigationScrolledTo(110);
+    await waitFor(() => {
+      expect(result.current.entries).toHaveLength(240);
+      expect(filesystemWatchHandler).toBeTypeOf("function");
+    });
+
+    // A change in C:\ starts a refresh, which lists the 240 rows on screen again, in two pages. The view
+    // scrolls while it reads, and the panel's page after those rows, answered between the refresh's pages,
+    // puts 360 rows on screen. The panel then asks for the page after them, while the refresh's last page is
+    // on its way.
+    step = "refreshing";
+    await reportChangeInRoot();
+    rerender({ virtualEndIndex: 330 });
+    await waitFor(() => expect(result.current.isLoadingMoreEntries).toBe(true));
+    await act(async () => {
+      heldRead.resolve();
+    });
+    await waitFor(() => expect(pageRequestsAt(360)).toHaveLength(1));
+    expect(result.current.entries).toHaveLength(360);
+    // Released outside act, which waits until no work is left: a page asked for again and again would hold it
+    // until the test times out.
+    heldLastPage.resolve();
+
+    await waitFor(() => expect(result.current.entries).toHaveLength(480));
+    expect(result.current.entries.map((entry) => entry.name)).toEqual(makeRootEntries(480).map((entry) => entry.name));
+    expect(pageRequestsAt(360)).toHaveLength(2);
+  });
+
+  it("takes the next page's offset from a refresh's rows as soon as they land", async () => {
+    const heldRead = createDeferred();
+    const heldLastPage = createDeferred();
+    let step = "listing";
+    mockRootListing(makeRootEntries(1000), async (payload) => {
+      if (step === "refreshing" && payload.refresh) {
+        step = "reading";
+        await heldRead.promise;
+      } else if (step === "reading" && payload.offset === 120) {
+        step = "lastPageHeld";
+        await heldLastPage.promise;
+      }
+    });
+
+    // Scrolled to row 110, the panel lists two pages. Replies can land between a commit and its effects; the
+    // layout effect stands in for that moment, and lets the refresh's last page land there.
+    const { result, rerender } = renderNavigationScrolledTo(110, (navigation) => {
+      if (step !== "lastPageHeld" || navigation.entries.length !== 360) return;
+      step = "lastPageLanding";
+      heldLastPage.resolve();
+    });
+    await waitFor(() => {
+      expect(result.current.entries).toHaveLength(240);
+      expect(filesystemWatchHandler).toBeTypeOf("function");
+    });
+
+    // A change in C:\ starts a refresh, whose read is slow. The view scrolls meanwhile, and the panel asks for
+    // the page after the 240 rows on screen, which is answered between the refresh's two pages. It puts 360
+    // rows on screen until the refresh's last page lands, before the effects of that render ask for the next.
+    step = "refreshing";
+    await reportChangeInRoot();
+    rerender({ virtualEndIndex: 330 });
+    await waitFor(() => expect(result.current.isLoadingMoreEntries).toBe(true));
+    // Released outside act: React renders between the replies, and runs a commit's effects in a later task.
+    heldRead.resolve();
+
+    await waitFor(() => expect(result.current.entries).toHaveLength(480));
+    expect(step).toBe("lastPageLanding");
+    expect(result.current.entries.map((entry) => entry.name)).toEqual(makeRootEntries(480).map((entry) => entry.name));
+    expect(pageRequestsAt(360)).toHaveLength(1);
   });
 
   it("loads additional directory pages on demand", async () => {
