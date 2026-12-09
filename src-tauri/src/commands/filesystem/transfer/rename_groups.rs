@@ -1,4 +1,6 @@
-use super::super::naming::{canonical_folder, invalid_name_reason, move_without_replacing};
+use super::super::naming::{
+  canonical_folder, invalid_name_reason, move_without_replacing, path_conflicts_with_existing,
+};
 use super::super::watcher::{
   remap_path_prefix, resume_watchers, retry_while_handles_close, suspend_watchers, FilesystemWatchState,
 };
@@ -212,6 +214,10 @@ fn rename_step(
     vec![(from, to)]
   };
   for (source, target) in step_moves {
+    // The move alone would go onto another hard link to the same file and drop the name moved.
+    if path_conflicts_with_existing(&target, &source) {
+      return Err(describe(io::ErrorKind::AlreadyExists.into()));
+    }
     retry_while_handles_close(|| move_without_replacing(&source, &target)).map_err(describe)?;
     moves.push((source, target));
   }

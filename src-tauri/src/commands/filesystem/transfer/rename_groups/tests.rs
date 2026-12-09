@@ -276,6 +276,27 @@ fn never_replaces_a_dangling_link_and_renames_one() {
 
 #[cfg(target_os = "windows")]
 #[test]
+fn never_drops_a_name_by_renaming_onto_another_hard_link_to_the_same_file() {
+  // The move alone wouldn't refuse it: NTFS moves onto another hard link to the same file and drops
+  // the name moved, also onto the name in another case. Undo and redo (a replay) have no dialog
+  // that checks names first.
+  for replay in [false, true] {
+    let test_root = unique_test_root("grayspace_rename_groups_hard_link");
+    create_files(&test_root, &[("a.txt", "shared")]);
+    fs::hard_link(test_root.join("a.txt"), test_root.join("b.txt")).expect("should create hard link");
+
+    // One call each, as a replay stops at its first failed group.
+    let outcomes = ["b.txt", "B.TXT"].map(|new_name| rename(&[vec![step(&test_root, "a.txt", new_name)]], replay));
+    let items = listing(&test_root);
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+    assert_eq!(outcomes, [[already_exists("b.txt")], [already_exists("B.TXT")]], "replay: {replay}");
+    assert_eq!(items, ["a.txt=shared", "b.txt=shared"], "replay: {replay}");
+  }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
 fn a_locked_item_fails_its_group_after_one_retry_and_the_group_is_moved_back() {
   use std::os::windows::fs::OpenOptionsExt;
 
