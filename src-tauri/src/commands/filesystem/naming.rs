@@ -125,14 +125,17 @@ fn build_next_collision_name(name: &str) -> String {
 
 /// The name stored for the item at `path`, found the way its folder matches names (regardless of
 /// case, unless the folder is set to tell case apart) and without following a link. None when
-/// nothing is there. FindFirstFileW takes the name as a pattern, but no name looked up here can
-/// hold a wildcard: invalid_name_reason refuses them.
+/// nothing is there. FindFirstFileW takes the name as a pattern, so a name with a wildcard in it,
+/// which Windows gives no item but a link's target can hold, finds nothing.
 #[cfg(target_os = "windows")]
 fn stored_name(path: &Path) -> Option<OsString> {
   use std::os::windows::ffi::{OsStrExt, OsStringExt};
   use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
   use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
 
+  if path.file_name()?.to_string_lossy().contains(['*', '?', '<', '>', '"']) {
+    return None;
+  }
   let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
   let mut found: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
   let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut found) };
@@ -151,15 +154,41 @@ fn stored_name(path: &Path) -> Option<OsString> {
   fs::symlink_metadata(path).ok().and(path.file_name().map(OsString::from))
 }
 
-/// Whether an item other than the one at `source_path` is at `candidate_path`, both in one folder,
-/// told by the names stored for them, not the names in the paths: a listing from before another
-/// program changed a name's case still shows the old case. A link is an item of its own, also one
-/// that leads nowhere, and so is another hard link to the same file, while the item's own name in
-/// another case is no clash. Folding case in Rust instead would miss the folder's own rules:
-/// to_lowercase pairs the Kelvin sign with 'k', and keeps a word-final 'σ' apart from 'Σ'.
+/// The item at `path` as its verbatim path, which follows links in the folders above it but not one
+/// at the end, with the name stored for it. None when nothing is there.
+fn entry_identity(path: &Path) -> Option<PathBuf> {
+  let path = verbatim_path(path).ok()?;
+  Some(path.with_file_name(stored_name(&path)?))
+}
+
+/// Whether `path` and `other` lead to one entry in one folder, however a local path spells them
+/// (case, 8.3 names, links in the folders above); a share path to a local folder still names
+/// another folder. Told by the names stored there, not the names in the paths: a listing from
+/// before another program changed a name's case still shows the old case. A link is an entry of
+/// its own, also one that leads nowhere, and so is another hard link to the same file. Folding case
+/// in Rust instead would miss the folder's own rules: to_lowercase pairs the Kelvin sign with 'k',
+/// and keeps a word-final 'σ' apart from 'Σ'.
+pub(super) fn is_same_entry(path: &Path, other: &Path) -> bool {
+  entry_identity(path).is_some_and(|identity| Some(identity) == entry_identity(other))
+}
+
+/// Whether `path` names the entry at `entry_path` or something inside it, by the way it is spelled
+/// (see `is_same_entry`): through a link to where that entry leads is not inside it.
+pub(super) fn is_within_entry(path: &Path, entry_path: &Path) -> bool {
+  let Some(entry) = entry_identity(entry_path) else {
+    return false;
+  };
+  path.ancestors().any(|folder| entry_identity(folder).as_ref() == Some(&entry))
+}
+
+/// Whether an item other than the one at `source_path` is at `candidate_path` (see
+/// `is_same_entry`). symlink_metadata, unlike exists(), finds a link that leads nowhere. A source
+/// that is gone clashes with nothing, so the step that needs it reports it gone.
 pub(super) fn path_conflicts_with_existing(candidate_path: &Path, source_path: &Path) -> bool {
-  let found = stored_name(candidate_path);
-  found.is_some() && found != stored_name(source_path)
+  if fs::symlink_metadata(candidate_path).is_err() {
+    return false;
+  }
+  entry_identity(source_path).is_some_and(|source| entry_identity(candidate_path) != Some(source))
 }
 
 pub(super) fn resolve_non_conflicting_name(
@@ -204,11 +233,12 @@ pub(super) fn move_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
   fs::rename(from, to)
 }
 
+/// symlink_metadata, unlike exists(), finds a link that leads nowhere.
 pub(super) fn resolve_non_conflicting_create_name(parent_path: &Path, requested_name: &str) -> String {
   let mut candidate_name = requested_name.to_string();
   loop {
     let candidate_path = parent_path.join(&candidate_name);
-    if !candidate_path.exists() {
+    if fs::symlink_metadata(&candidate_path).is_err() {
       return candidate_name;
     }
     candidate_name = build_next_collision_name(&candidate_name);

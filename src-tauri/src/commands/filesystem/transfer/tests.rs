@@ -1,3 +1,5 @@
+#[cfg(target_os = "windows")]
+use super::super::naming::is_same_entry;
 use super::{
   copy_across_devices, copy_item, delete_paths_core, filesystem_transfer_conflicts, import_paths_core,
   move_item, move_whole, ConflictPolicy, TransferProgress,
@@ -570,4 +572,408 @@ fn import_paths_core_counts_bytes_and_items() {
   assert_eq!(progress.bytes_total, 1024);
   assert_eq!(progress.bytes_done, 1024);
   assert_eq!(progress.items_done, 1);
+}
+
+#[cfg(target_os = "windows")]
+fn create_junction(link: &Path, target: &Path) -> bool {
+  std::process::Command::new("cmd")
+    .args(["/C", "mklink", "/J"])
+    .arg(link)
+    .arg(target)
+    .output()
+    .is_ok_and(|output| output.status.success())
+}
+
+/// The items in `dir`, sorted: "name/" for a folder, "name@" for a link, "name=contents" for a file.
+#[cfg(target_os = "windows")]
+fn listing(dir: &Path) -> Vec<String> {
+  let mut items: Vec<String> = fs::read_dir(dir)
+    .expect("should list folder")
+    .map(|entry| {
+      let entry = entry.expect("should read entry");
+      let name = entry.file_name().to_string_lossy().to_string();
+      let file_type = entry.file_type().expect("should read entry type");
+      if file_type.is_symlink() {
+        format!("{name}@")
+      } else if file_type.is_dir() {
+        format!("{name}/")
+      } else {
+        format!("{name}={}", fs::read_to_string(entry.path()).expect("should read file"))
+      }
+    })
+    .collect();
+  items.sort();
+  items
+}
+
+#[cfg(target_os = "windows")]
+fn path_string(path: &Path) -> String {
+  path.to_string_lossy().to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn taken_error(name: &str) -> String {
+  format!("An item named '{name}' already exists in the destination folder.")
+}
+
+#[cfg(target_os = "windows")]
+fn conflict_paths(sources: &[&Path], destination_dir: &Path) -> Vec<String> {
+  let sources = sources.iter().map(|source| path_string(source)).collect();
+  filesystem_transfer_conflicts(sources, path_string(destination_dir))
+    .into_iter()
+    .map(|conflict| conflict.path)
+    .collect()
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_move_never_replaces_a_link_that_leads_nowhere() {
+  let (test_root, source_dir, destination_dir) = create_conflict_fixture("grayspace_move_onto_a_dangling_link");
+  fs::remove_file(destination_dir.join("notes.txt")).expect("should make room for a link");
+  fs::create_dir_all(test_root.join("gone")).expect("should create folder");
+  let linked = create_junction(&destination_dir.join("notes.txt"), &test_root.join("gone"));
+  fs::remove_dir(test_root.join("gone")).expect("should remove the junction's folder");
+  if !linked {
+    eprintln!("skipped: cannot create a junction here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  // Taken for what it leads to, the link counted as no item, and the move replaced it for good.
+  let notes = source_dir.join("notes.txt");
+  let conflicts = conflict_paths(&[&notes], &destination_dir);
+  let moved = [ConflictPolicy::Fail, ConflictPolicy::KeepBoth].map(|policy| {
+    move_item(&notes, &destination_dir, None, policy, &mut TransferProgress::silent()).map(|result| result.destination)
+  });
+  let destination_items = listing(&destination_dir);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert_eq!(conflicts, [path_string(&notes)]);
+  assert_eq!(moved, [Err(taken_error("notes.txt")), Ok(Some(path_string(&destination_dir.join("notes.001.txt"))))]);
+  assert_eq!(destination_items, ["notes.001.txt=new", "notes.txt@"]);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_copy_never_writes_through_a_file_link_that_leads_nowhere() {
+  let (test_root, source_dir, destination_dir) = create_conflict_fixture("grayspace_copy_onto_a_dangling_link");
+  fs::remove_file(destination_dir.join("notes.txt")).expect("should make room for a link");
+  fs::create_dir_all(test_root.join("elsewhere")).expect("should create folder");
+  // A link to a file needs Developer Mode or an elevated process.
+  let elsewhere_notes = test_root.join("elsewhere").join("notes.txt");
+  if std::os::windows::fs::symlink_file(elsewhere_notes, destination_dir.join("notes.txt")).is_err() {
+    eprintln!("skipped: cannot create a symlink here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  // Taken for what it leads to, the link counted as no item, and the copy wrote through it into the
+  // folder it leads to.
+  let notes = source_dir.join("notes.txt");
+  let conflicts = conflict_paths(&[&notes], &destination_dir);
+  let copied = [ConflictPolicy::Fail, ConflictPolicy::KeepBoth]
+    .map(|policy| copy_item(&notes, &destination_dir, policy, &mut TransferProgress::silent()));
+  // The link goes to the Recycle Bin, and the copy takes its place.
+  let replaced = copy_item(&notes, &destination_dir, ConflictPolicy::Replace, &mut TransferProgress::silent());
+  let destination_items = listing(&destination_dir);
+  let elsewhere_items = listing(&test_root.join("elsewhere"));
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert_eq!(conflicts, [path_string(&notes)]);
+  assert_eq!(copied, [Err(taken_error("notes.txt")), Ok(Some(destination_dir.join("notes.001.txt")))]);
+  assert_eq!(replaced, Ok(Some(destination_dir.join("notes.txt"))));
+  assert_eq!(destination_items, ["notes.001.txt=new", "notes.txt=new"]);
+  assert!(elsewhere_items.is_empty(), "nothing should be written where the link leads: {elsewhere_items:?}");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_link_to_the_item_itself_at_the_destination_is_a_conflict_that_replace_settles() {
+  let test_root = unique_test_root("grayspace_transfer_onto_a_link_to_itself");
+  let (source_dir, destination_dir) = (test_root.join("source"), test_root.join("destination"));
+  let photos = source_dir.join("photos");
+  fs::create_dir_all(&photos).expect("should create source folder");
+  fs::write(photos.join("a.txt"), "a").expect("should create file");
+  fs::create_dir_all(&destination_dir).expect("should create destination folder");
+  if !create_junction(&destination_dir.join("photos"), &photos) {
+    eprintln!("skipped: cannot create a junction here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  // Taken for the item itself, the link made a move do nothing and a copy keep both, without asking.
+  let conflicts: Vec<(String, bool)> =
+    filesystem_transfer_conflicts(vec![path_string(&photos)], path_string(&destination_dir))
+      .into_iter()
+      .map(|conflict| (conflict.path, conflict.merges_folders))
+      .collect();
+  let refused = [
+    move_item(&photos, &destination_dir, None, ConflictPolicy::Fail, &mut TransferProgress::silent()).err(),
+    copy_item(&photos, &destination_dir, ConflictPolicy::Fail, &mut TransferProgress::silent()).err(),
+  ];
+  // The link goes to the Recycle Bin, and the folder takes its place.
+  let replaced = move_item(&photos, &destination_dir, None, ConflictPolicy::Replace, &mut TransferProgress::silent())
+    .map(|result| result.destination);
+  let source_items = listing(&source_dir);
+  let destination_items = listing(&destination_dir);
+  let moved_items = listing(&destination_dir.join("photos"));
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert_eq!(conflicts, [(path_string(&photos), false)]);
+  assert_eq!(refused, [Some(taken_error("photos")), Some(taken_error("photos"))]);
+  assert_eq!(replaced, Ok(Some(path_string(&destination_dir.join("photos")))));
+  assert!(source_items.is_empty(), "the folder should have moved: {source_items:?}");
+  assert_eq!(destination_items, ["photos/"]);
+  assert_eq!(moved_items, ["a.txt=a"]);
+}
+
+/// The outcomes of moving, then copying, `name` from `source_dir` into `destination_dir` with Replace.
+#[cfg(target_os = "windows")]
+fn replace_both_ways(source_dir: &Path, destination_dir: &Path, name: &str) -> [Result<(), String>; 2] {
+  let source = source_dir.join(name);
+  [
+    move_item(&source, destination_dir, None, ConflictPolicy::Replace, &mut TransferProgress::silent()).map(|_| ()),
+    copy_item(&source, destination_dir, ConflictPolicy::Replace, &mut TransferProgress::silent()).map(|_| ()),
+  ]
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn replace_refuses_a_link_that_leads_to_the_item_or_through_it() {
+  let test_root = unique_test_root("grayspace_replace_with_a_link_to_it");
+  let [source_dir, destination_dir, real] = ["source", "destination", "real"].map(|name| test_root.join(name));
+  fs::create_dir_all(&source_dir).expect("should create source folder");
+  fs::create_dir_all(destination_dir.join("photos")).expect("should create destination folder");
+  fs::write(destination_dir.join("photos").join("keep.txt"), "keep").expect("should create file");
+  fs::create_dir_all(destination_dir.join("relayed")).expect("should create destination folder");
+  fs::create_dir_all(real.join("sub")).expect("should create folder");
+  fs::write(real.join("sub").join("keep.txt"), "keep").expect("should create file");
+  // photos leads to the folder it would replace, current to the link it would replace, inner into
+  // the folder through the link it would replace, and relayed to the folder through another link.
+  let linked = [
+    (destination_dir.join("current"), real.clone()),
+    (destination_dir.join("inner"), real.clone()),
+    (test_root.join("relay"), destination_dir.join("relayed")),
+    (source_dir.join("photos"), destination_dir.join("photos")),
+    (source_dir.join("current"), destination_dir.join("current")),
+    (source_dir.join("inner"), destination_dir.join("inner").join("sub")),
+    (source_dir.join("relayed"), test_root.join("relay")),
+  ]
+  .iter()
+  .all(|(link, target)| create_junction(link, target));
+  if !linked {
+    eprintln!("skipped: cannot create a junction here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  // Moved into the place of the item, each link would lead to itself once that item went to the
+  // Recycle Bin.
+  let names = ["photos", "current", "inner", "relayed"];
+  let refused = names.map(|name| replace_both_ways(&source_dir, &destination_dir, name));
+  let source_items = listing(&source_dir);
+  let destination_items = listing(&destination_dir);
+  let reached = [listing(&destination_dir.join("photos")), listing(&destination_dir.join("current").join("sub"))];
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  let refusal =
+    |name: &str| Err(format!("Cannot replace '{}' with a link to it.", destination_dir.join(name).display()));
+  assert_eq!(refused, names.map(|name| [refusal(name), refusal(name)]));
+  assert_eq!(source_items, ["current@", "inner@", "photos@", "relayed@"]);
+  assert_eq!(destination_items, ["current@", "inner@", "photos/", "relayed/"]);
+  assert_eq!(reached, [["keep.txt=keep"], ["keep.txt=keep"]]);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn replace_refuses_a_file_link_to_the_file_or_link_it_would_replace() {
+  let test_root = unique_test_root("grayspace_replace_with_a_file_link_to_it");
+  let (source_dir, destination_dir) = (test_root.join("source"), test_root.join("destination"));
+  fs::create_dir_all(&source_dir).expect("should create source folder");
+  fs::create_dir_all(&destination_dir).expect("should create destination folder");
+  fs::write(destination_dir.join("notes.txt"), "notes").expect("should create file");
+  fs::write(test_root.join("real.txt"), "real").expect("should create file");
+  // A link to a file needs Developer Mode or an elevated process.
+  let linked = [
+    (destination_dir.join("current.txt"), test_root.join("real.txt")),
+    (source_dir.join("notes.txt"), destination_dir.join("notes.txt")),
+    (source_dir.join("current.txt"), destination_dir.join("current.txt")),
+  ]
+  .iter()
+  .all(|(link, target)| std::os::windows::fs::symlink_file(target, link).is_ok());
+  if !linked {
+    eprintln!("skipped: cannot create a symlink here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  let names = ["notes.txt", "current.txt"];
+  let refused = names.map(|name| replace_both_ways(&source_dir, &destination_dir, name));
+  let source_items = listing(&source_dir);
+  let destination_items = listing(&destination_dir);
+  let reached = fs::read_to_string(destination_dir.join("current.txt"));
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  let refusal =
+    |name: &str| Err(format!("Cannot replace '{}' with a link to it.", destination_dir.join(name).display()));
+  assert_eq!(refused, names.map(|name| [refusal(name), refusal(name)]));
+  assert_eq!(source_items, ["current.txt@", "notes.txt@"]);
+  assert_eq!(destination_items, ["current.txt@", "notes.txt=notes"]);
+  assert_eq!(reached.ok(), Some("real".to_string()));
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn replace_swaps_a_link_for_another_that_leads_to_the_same_folder() {
+  let test_root = unique_test_root("grayspace_replace_link_with_link");
+  let (source_dir, destination_dir, photos) =
+    (test_root.join("source"), test_root.join("destination"), test_root.join("photos"));
+  fs::create_dir_all(&source_dir).expect("should create source folder");
+  fs::create_dir_all(&destination_dir).expect("should create destination folder");
+  fs::create_dir_all(&photos).expect("should create folder");
+  fs::write(photos.join("keep.txt"), "keep").expect("should create file");
+  if !create_junction(&source_dir.join("shortcut"), &photos)
+    || !create_junction(&destination_dir.join("shortcut"), &photos)
+  {
+    eprintln!("skipped: cannot create a junction here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  // Only the link there goes to the Recycle Bin; the folder both lead to stays.
+  let source = source_dir.join("shortcut");
+  let moved = move_item(&source, &destination_dir, None, ConflictPolicy::Replace, &mut TransferProgress::silent())
+    .map(|result| result.destination);
+  let source_items = listing(&source_dir);
+  let destination_items = listing(&destination_dir);
+  let photos_items = listing(&photos);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert_eq!(moved, Ok(Some(path_string(&destination_dir.join("shortcut")))));
+  assert!(source_items.is_empty(), "the link should have moved: {source_items:?}");
+  assert_eq!(destination_items, ["shortcut@"]);
+  assert_eq!(photos_items, ["keep.txt=keep"]);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_link_that_leads_nowhere_moves_as_itself() {
+  let test_root = unique_test_root("grayspace_move_links");
+  let (source_dir, destination_dir) = (test_root.join("source"), test_root.join("destination"));
+  fs::create_dir_all(&source_dir).expect("should create source folder");
+  fs::create_dir_all(&destination_dir).expect("should create destination folder");
+  fs::write(destination_dir.join("keep.txt"), "keep").expect("should create file");
+  fs::create_dir_all(test_root.join("gone")).expect("should create folder");
+  let linked = create_junction(&source_dir.join("lost"), &test_root.join("gone"));
+  fs::remove_dir(test_root.join("gone")).expect("should remove the junction's folder");
+  if !linked {
+    eprintln!("skipped: cannot create a junction here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  // Taken for what it leads to, the link seemed not to be there.
+  let lost = source_dir.join("lost");
+  let moved = move_item(&lost, &destination_dir, None, ConflictPolicy::Fail, &mut TransferProgress::silent())
+    .map(|result| result.destination);
+  let source_items = listing(&source_dir);
+  let destination_items = listing(&destination_dir);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert_eq!(moved, Ok(Some(path_string(&destination_dir.join("lost")))));
+  assert!(source_items.is_empty(), "the link should have moved: {source_items:?}");
+  assert_eq!(destination_items, ["keep.txt=keep", "lost@"]);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_link_to_a_folder_goes_into_it_no_more_than_the_folder_does() {
+  let test_root = unique_test_root("grayspace_transfer_a_link_into_its_folder");
+  let (source_dir, destination_dir) = (test_root.join("source"), test_root.join("destination"));
+  let (inbox, shortcut) = (source_dir.join("inbox"), test_root.join("shortcut"));
+  fs::create_dir_all(destination_dir.join("free")).expect("should create destination folder");
+  fs::create_dir_all(destination_dir.join("sub").join("inbox")).expect("should create destination folders");
+  fs::create_dir_all(&source_dir).expect("should create source folder");
+  if !create_junction(&inbox, &destination_dir) || !create_junction(&shortcut, &inbox) {
+    eprintln!("skipped: cannot create a junction here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  // Moved into a folder reached through it, as 'inbox\free' is, or 'shortcut\free' through a link to
+  // it, the link would land where it leads, the path given back would name nothing, so undo would
+  // fail, and Replace would leave it under its staging name. The folder it leads to, spelled
+  // directly, is refused too, as telling the two apart would take resolving paths link by link.
+  let refused = [
+    move_item(&inbox, &destination_dir, None, ConflictPolicy::Fail, &mut TransferProgress::silent()).err(),
+    move_item(&inbox, &destination_dir.join("free"), None, ConflictPolicy::Fail, &mut TransferProgress::silent()).err(),
+    move_item(&inbox, &inbox.join("free"), None, ConflictPolicy::Fail, &mut TransferProgress::silent()).err(),
+    move_item(&inbox, &inbox.join("sub"), None, ConflictPolicy::Replace, &mut TransferProgress::silent()).err(),
+    copy_item(&inbox, &inbox.join("free"), ConflictPolicy::Fail, &mut TransferProgress::silent()).err(),
+    move_item(&inbox, &shortcut.join("free"), None, ConflictPolicy::Fail, &mut TransferProgress::silent()).err(),
+  ];
+  let source_items = listing(&source_dir);
+  let free_items = listing(&destination_dir.join("free"));
+  let sub_items = listing(&destination_dir.join("sub"));
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  let into_descendant = |verb: &str| Some(format!("Cannot {verb} a folder into itself or one of its descendants."));
+  assert_eq!(refused, [
+    Some("Cannot move a file or folder into itself.".to_string()),
+    into_descendant("move"),
+    into_descendant("move"),
+    into_descendant("move"),
+    into_descendant("copy"),
+    into_descendant("move"),
+  ]);
+  assert_eq!(source_items, ["inbox@"]);
+  assert!(free_items.is_empty(), "nothing should have moved in: {free_items:?}");
+  assert_eq!(sub_items, ["inbox/"]);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn an_item_named_through_a_link_or_in_another_case_is_already_in_place() {
+  let test_root = unique_test_root("grayspace_transfer_same_item_another_way");
+  let real = test_root.join("real");
+  fs::create_dir_all(&real).expect("should create folder");
+  fs::write(real.join("notes.txt"), "notes").expect("should create file");
+  let link = test_root.join("link");
+  if !create_junction(&link, &real) {
+    eprintln!("skipped: cannot create a junction here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  // Panes keep a folder as it was typed or reached, so one item can come spelled several ways.
+  let linked_notes = link.join("notes.txt");
+  let shouted_real = test_root.join("REAL");
+  let conflicts = conflict_paths(&[&linked_notes], &real);
+  let moved = [(&linked_notes, &real), (&real.join("notes.txt"), &shouted_real)].map(|(source, destination)| {
+    move_item(source, destination, None, ConflictPolicy::Fail, &mut TransferProgress::silent())
+      .map(|result| result.destination)
+  });
+  let copied = copy_item(&linked_notes, &real, ConflictPolicy::Fail, &mut TransferProgress::silent());
+  let real_items = listing(&real);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert!(conflicts.is_empty(), "no source should be taken for a conflict: {conflicts:?}");
+  assert_eq!(moved, [Ok(None), Ok(None)]);
+  assert_eq!(copied, Ok(Some(real.join("notes.001.txt"))));
+  assert_eq!(real_items, ["notes.001.txt=notes", "notes.txt=notes"]);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_name_with_a_wildcard_names_no_item() {
+  let test_root = unique_test_root("grayspace_wildcard_names");
+  let photos = test_root.join("photos");
+  fs::create_dir_all(&photos).expect("should create folder");
+
+  // A link's target can hold any name, and leads_through looks each one up: FindFirstFileW, which
+  // takes the name for a pattern, matched 'phot?s' to 'photos'.
+  let same = ["phot?s", "p*", "phot<", "photo>", "photos\""].map(|name| is_same_entry(&test_root.join(name), &photos));
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert_eq!(same, [false; 5]);
 }

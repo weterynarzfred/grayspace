@@ -1,4 +1,4 @@
-use super::naming::resolve_non_conflicting_create_name;
+use super::naming::{is_same_entry, is_within_entry, path_conflicts_with_existing, resolve_non_conflicting_create_name};
 use merge::{is_folder_merge, merge_copy, merge_move, MergeRecord};
 use replace::{replace_item, Transfer};
 use serde::{Deserialize, Serialize};
@@ -187,6 +187,11 @@ fn is_real_dir(path: &Path) -> bool {
   fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
 
+/// A symlink or junction, also one that leads nowhere.
+fn is_link(path: &Path) -> bool {
+  fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+}
+
 fn remove_path(path: &Path) -> Result<(), String> {
   if path.is_dir() {
     fs::remove_dir_all(path).map_err(|error| path_error(path, error))
@@ -311,8 +316,7 @@ pub(super) fn copy_path_recursive(
 /// A link to a folder that holds the folder being written: copying it would copy the copy again
 /// inside itself, without end.
 fn links_into_the_copy(source_path: &Path, destination_path: &Path) -> bool {
-  let is_link = fs::symlink_metadata(source_path).is_ok_and(|metadata| metadata.file_type().is_symlink());
-  if !is_link {
+  if !is_link(source_path) {
     return false;
   }
   let target = fs::canonicalize(source_path);
@@ -320,12 +324,21 @@ fn links_into_the_copy(source_path: &Path, destination_path: &Path) -> bool {
   matches!((target, destination_dir), (Ok(target), Some(Ok(dir))) if dir.starts_with(&target))
 }
 
+/// A folder can't go into itself or what it holds. Nor can a link to one: moved into a folder reached
+/// through it, the link would land where it leads, and the path given back would name nothing.
+/// Telling such a path from another way there would take resolving it link by link, drive mappings
+/// included.
 fn validate_transfer(source_path: &Path, destination_dir_path: &Path, verb: &str) -> Result<(), String> {
-  if !source_path.exists() {
+  // symlink_metadata, unlike exists(), finds a link that leads nowhere.
+  if fs::symlink_metadata(source_path).is_err() {
     return Err(format!("The source path '{}' does not exist.", source_path.to_string_lossy()));
   }
   if !destination_dir_path.is_dir() {
     return Err("The destination must be an existing folder.".to_string());
+  }
+  // Only a folder, or a link to one, can hold the destination; a link that leads nowhere holds nothing.
+  if !source_path.is_dir() {
+    return Ok(());
   }
 
   let source_canonical = fs::canonicalize(source_path).map_err(|error| error.to_string())?;
@@ -333,7 +346,7 @@ fn validate_transfer(source_path: &Path, destination_dir_path: &Path, verb: &str
   if source_canonical == destination_canonical {
     return Err(format!("Cannot {verb} a file or folder into itself."));
   }
-  if source_canonical.is_dir() && destination_canonical.starts_with(&source_canonical) {
+  if destination_canonical.starts_with(&source_canonical) {
     return Err(format!("Cannot {verb} a folder into itself or one of its descendants."));
   }
   Ok(())
@@ -371,11 +384,14 @@ fn resolve_destination(
     .or_else(|| source_path.file_name())
     .ok_or_else(|| "Cannot determine the item name for this path.".to_string())?;
   let destination_path = destination_dir_path.join(name);
-  if !destination_path.exists() {
+  // symlink_metadata, unlike exists(), finds a link that leads nowhere, which a move would replace
+  // and a copy write through.
+  if fs::symlink_metadata(&destination_path).is_err() {
     return Ok(Destination::Free(destination_path));
   }
 
-  let is_same_item = fs::canonicalize(&destination_path).ok() == fs::canonicalize(source_path).ok();
+  // A link there, also one to the source, is an item of its own.
+  let is_same_item = is_same_entry(&destination_path, source_path);
   let effective_policy = if is_same_item && is_copy { ConflictPolicy::KeepBoth } else { policy };
   if is_same_item && !is_copy {
     return Ok(Destination::AlreadyThere);
@@ -387,6 +403,11 @@ fn resolve_destination(
       resolve_non_conflicting_create_name(destination_dir_path, &name.to_string_lossy()),
     ))),
     ConflictPolicy::Replace => {
+      // Moved into the place of an item it leads to, or through, a link would lead to itself; copied,
+      // it would replace the item with a copy of itself or of something inside it, as unlikely meant.
+      if leads_through(source_path, &destination_path) {
+        return Err(format!("Cannot replace '{}' with a link to it.", destination_path.display()));
+      }
       let merges = is_folder_merge(source_path, &destination_path);
       if reaches_source(source_path, &destination_path, merges) {
         return Err(format!(
@@ -398,6 +419,26 @@ fn resolve_destination(
       Ok(if merges { Destination::Merge(destination_path) } else { Destination::Replace(destination_path) })
     }
   }
+}
+
+/// Whether the link at `source_path` leads to the item at `destination_path` or into it, at once or
+/// through the links its target leads on to, followed one at a time and kept as each link spells its
+/// target: canonical paths can't tell a link to that item from a link to where that item leads,
+/// which may take its place. A link among the folders a target names isn't followed.
+fn leads_through(source_path: &Path, destination_path: &Path) -> bool {
+  let mut hop = source_path.to_path_buf();
+  // Windows gives up on a path after 63 reparse points, so no longer chain leads anywhere.
+  for _ in 0..63 {
+    let Ok(target) = fs::read_link(&hop) else {
+      return false;
+    };
+    // A relative target is taken from the link's folder.
+    hop = hop.with_file_name(target);
+    if is_within_entry(&hop, destination_path) {
+      return true;
+    }
+  }
+  false
 }
 
 /// Whether replacing or merging into `destination_path` reaches the source inside it, as moving
@@ -538,8 +579,9 @@ pub(super) fn copy_item(
   Ok(Some(destination_path))
 }
 
-/// Source paths whose name is already taken in the destination folder. Copies into the item's own
-/// folder and moves to where the item already is are not conflicts.
+/// Source paths whose name is already taken in the destination folder (see
+/// `path_conflicts_with_existing`). Copies into the item's own folder and moves to where the item
+/// already is are not conflicts.
 #[tauri::command]
 pub fn filesystem_transfer_conflicts(sources: Vec<String>, destination_dir: String) -> Vec<TransferConflict> {
   let destination_dir_path = PathBuf::from(destination_dir);
@@ -548,8 +590,7 @@ pub fn filesystem_transfer_conflicts(sources: Vec<String>, destination_dir: Stri
     .filter_map(|source| {
       let source_path = Path::new(&source);
       let destination_path = destination_dir_path.join(source_path.file_name()?);
-      let is_conflict = destination_path.exists()
-        && fs::canonicalize(&destination_path).ok() != fs::canonicalize(source_path).ok();
+      let is_conflict = path_conflicts_with_existing(&destination_path, source_path);
       let merges_folders = is_folder_merge(source_path, &destination_path);
       is_conflict.then(|| TransferConflict { path: source, merges_folders })
     })
