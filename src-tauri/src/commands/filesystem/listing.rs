@@ -11,7 +11,10 @@ use tauri::State;
 pub struct FsEntry {
   pub(super) name: String,
   pub(super) path: String,
+  /// Also for a link to a folder (see `lists_as_folder`).
   pub(super) is_dir: bool,
+  /// A symlink or junction, also one that leads nowhere.
+  pub(super) is_link: bool,
   pub(super) size_bytes: Option<u64>,
   pub(super) modified_ms: Option<u64>,
   pub(super) is_hidden: bool,
@@ -134,17 +137,33 @@ fn is_hidden_entry(name: &str, _metadata: &fs::Metadata) -> bool {
   name.starts_with('.')
 }
 
+/// A folder, or a link to one. Junctions and links to folders carry the folder attribute themselves,
+/// so, as in Explorer, they list as folders without a look at where they lead: a link to a sleeping
+/// disk or an offline share doesn't hold up the listing, and one that leads nowhere lists as a
+/// folder that fails to open.
+#[cfg(target_os = "windows")]
+pub(super) fn lists_as_folder(file_type: fs::FileType, _path: &Path) -> bool {
+  use std::os::windows::fs::FileTypeExt;
+  file_type.is_dir() || file_type.is_symlink_dir()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(super) fn lists_as_folder(file_type: fs::FileType, path: &Path) -> bool {
+  file_type.is_dir() || (file_type.is_symlink() && path.is_dir())
+}
+
+/// Size, time and the hidden flag are a link's own, as Explorer shows them.
 pub(super) fn read_fs_entry(dir_entry: &fs::DirEntry) -> Result<FsEntry, String> {
   let name = dir_entry.file_name().to_string_lossy().to_string();
-  let is_dir = dir_entry
-    .file_type()
-    .map_err(|error| error.to_string())?
-    .is_dir();
+  let path = dir_entry.path();
+  let file_type = dir_entry.file_type().map_err(|error| error.to_string())?;
+  let is_dir = lists_as_folder(file_type, &path);
   let metadata = dir_entry.metadata().ok();
 
   Ok(FsEntry {
-    path: dir_entry.path().to_string_lossy().to_string(),
+    path: path.to_string_lossy().to_string(),
     is_dir,
+    is_link: file_type.is_symlink(),
     size_bytes: metadata.as_ref().filter(|_| !is_dir).map(fs::Metadata::len),
     modified_ms: metadata.as_ref().and_then(|metadata| system_time_to_epoch_millis(metadata.modified())),
     is_hidden: metadata.as_ref().is_some_and(|metadata| is_hidden_entry(&name, metadata)),

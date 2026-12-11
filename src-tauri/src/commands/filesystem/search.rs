@@ -134,8 +134,7 @@ pub(super) fn walk_matching_entries(
       } else {
         format!("{dir_relative_path}/{}", entry.name)
       };
-      let is_symlink = dir_entry.file_type().is_ok_and(|file_type| file_type.is_symlink());
-      let descend = entry.is_dir && !is_symlink && criteria.should_descend(&entry.name, &dir_entry.path());
+      let descend = entry.is_dir && !entry.is_link && criteria.should_descend(&entry.name, &dir_entry.path());
       if criteria.matches(&entry.name, &relative_path) && !on_match(entry) {
         return;
       }

@@ -114,6 +114,33 @@ export async function runMove(operation, { sourcePaths, destinationDir, openChoi
   return getOperationOutcome(operation, moved.error);
 }
 
+const MAX_LISTED_LINK_NAMES = 3;
+
+// Links inside the copied folders that lead nowhere, to a folder no one may list (like
+// Documents\My Music) or back into what is copied: the copy can't follow them and leaves them out.
+// Each is named by its path from the copied item on (Photos\Old, not just Old): a bare name can't
+// tell apart two links of one name.
+function notifyLeftOutLinks(pushNotification, leftOutLinks, sourcePaths) {
+  if (leftOutLinks.length === 0) return;
+  // The backend spells each from its source as given, and a path from outside, like a paste from
+  // another app, may use forward slashes or end in a separator.
+  const withBackslashes = (path) => path.replaceAll("/", "\\");
+  const sourceFolders = sourcePaths.map((path) => withBackslashes(path).replace(/\\+$/, ""));
+  const nameInCopy = (linkPath) => {
+    const path = withBackslashes(linkPath);
+    const sourceFolder = sourceFolders.find((folder) => path.startsWith(`${folder}\\`));
+    return path.slice(sourceFolder.lastIndexOf("\\") + 1);
+  };
+  const names = leftOutLinks.slice(0, MAX_LISTED_LINK_NAMES).map(nameInCopy);
+  const remainingCount = leftOutLinks.length - names.length;
+  pushNotification?.({
+    title: `Left out ${leftOutLinks.length} ${leftOutLinks.length === 1 ? "link" : "links"}`,
+    message: `${names.join(", ")}${remainingCount > 0 ? ` and ${remainingCount} more` : ""} can't be followed.`,
+    tone: "warning",
+    takeFocus: false,
+  });
+}
+
 // A copy, or an import of items dropped from Explorer, in one backend call. Copies record no
 // history.
 export async function runCopy(operation, {
@@ -138,12 +165,15 @@ export async function runCopy(operation, {
   // Also when it fails or is cancelled part way: what was copied by then stays.
   operation.changedFolders = [destinationDir];
   try {
-    await invoke("import_paths", {
+    const copied = await invoke("import_paths", {
       paths: resolved.sourcePaths,
       destinationDir,
       jobId: operation.id,
       conflictPolicy: resolved.conflictPolicy,
     });
+    // Also when it stopped part way: what it copied by then stays, without those links.
+    notifyLeftOutLinks(pushNotification, copied.leftOutLinks, resolved.sourcePaths);
+    if (copied.error) throw copied.error;
   } catch (copyError) {
     // A cancelled copy fails with the backend's cancel error, which is no failure to show.
     if (operation.cancelRequested) return "cancelled";

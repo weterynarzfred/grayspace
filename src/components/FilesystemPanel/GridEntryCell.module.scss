@@ -48,7 +48,10 @@
 }
 
 // Sized in JS: the cell's full inner width (see FilesystemPanel), which the row height relies on.
+// Holds the link badge too.
 .cellPreview {
+  --link-badge-size: calc(var(--grid-preview-size, 32px) * 0.3);
+  position: relative;
   width: var(--grid-preview-size, 32px);
   height: var(--grid-preview-size, 32px);
   display: flex;

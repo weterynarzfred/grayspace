@@ -209,7 +209,7 @@ pub fn filesystem_get_properties(path: &str) -> Result<FsPathProperties, String>
   let metadata = fs::metadata(&target_path)
     .or_else(|_| fs::symlink_metadata(&target_path))
     .map_err(|_| format!("The path '{}' does not exist.", normalized_path))?;
-  let is_dir = metadata.is_dir();
+  let is_dir = listing::lists_as_folder(metadata.file_type(), &target_path);
 
   Ok(FsPathProperties {
     path: normalized_path.to_string(),

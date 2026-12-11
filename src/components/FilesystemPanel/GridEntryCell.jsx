@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { resolveFilesystemIconClass } from "./fileIconResolver";
 import useFilesystemEntryDnd from "./hooks/useFilesystemEntryDnd";
+import LinkBadge from "./LinkBadge";
 import { getParentDirectoryPath } from "../../utils/pathWatch";
 import styles from "./GridEntryCell.module.scss";
 
@@ -92,6 +93,7 @@ export default function GridEntryCell({
         />
         : <span className={`${styles.cellIcon} icon ${iconClass}`} aria-hidden />
       }
+      {entry.is_link && <LinkBadge />}
     </span>
   );
 

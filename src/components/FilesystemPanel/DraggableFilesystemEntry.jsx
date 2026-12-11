@@ -3,13 +3,16 @@ import EntryItem from "./EntryItem";
 import { getEntryDetails } from "./filesystemEntryDetails";
 import useFilesystemEntryDnd from "./hooks/useFilesystemEntryDnd";
 
-function getMetaPresentation(entryName, isDirectory, isWorkspaceFolder) {
+function getMetaLabel(isConfigFolder, isDirectory, isLink) {
+  if (isConfigFolder) return "config";
+  if (isDirectory) return isLink ? "Folder link" : "Folder";
+  return isLink ? "File link" : "File";
+}
+
+function getMetaPresentation(entryName, isDirectory, isLink, isWorkspaceFolder) {
   const isConfigFolder = isDirectory && (entryName ?? "").toLowerCase() === ".grayspace";
   const shouldUseConfigStyle = isConfigFolder || isWorkspaceFolder;
-
-  let metaLabel = "File";
-  if (isConfigFolder) metaLabel = "config";
-  else if (isDirectory) metaLabel = "Folder";
+  const metaLabel = getMetaLabel(isConfigFolder, isDirectory, isLink);
 
   return {
     metaLabel,
@@ -60,7 +63,7 @@ function DraggableFilesystemEntry({
     shouldUseConfigStyle,
     contextKind,
     thumbnailValue,
-  } = getMetaPresentation(entry.name, isDirectory, isWorkspaceFolder);
+  } = getMetaPresentation(entry.name, isDirectory, entry.is_link, isWorkspaceFolder);
 
   return <EntryItem
     label={entry.name}
@@ -68,6 +71,7 @@ function DraggableFilesystemEntry({
     isSelected={isSelected}
     isFile={!isDirectory}
     isDirectory={isDirectory}
+    isLink={entry.is_link}
     isConfig={shouldUseConfigStyle}
     isHidden={entry.is_hidden}
     details={showDetails ? getEntryDetails(entry) : null}

@@ -815,15 +815,15 @@ fn properties_and_the_search_refresh_find_a_link_that_leads_nowhere() {
   }
 
   // Looked up through the link, it seemed not to be there, though the listing shows it. It is
-  // described as the listing describes it, while a link that leads somewhere is described by what
-  // it leads to.
+  // described as the listing describes it, a folder link, while a link that leads somewhere is
+  // described by what it leads to.
   let [link, live_link] = [&link_path, &live_link_path].map(|path| path.to_string_lossy().to_string());
   let properties = [&link, &live_link]
     .map(|path| filesystem_get_properties(path).map(|properties| (properties.entry_type, properties.size_bytes)));
   let existing = filesystem_existing_paths(vec![link.clone(), test_root.join("gone").to_string_lossy().to_string()]);
   fs::remove_dir_all(&test_root).expect("should clean up temp root");
 
-  assert_eq!(properties, [Ok(("File".to_string(), Some(0))), Ok(("Folder".to_string(), None))]);
+  assert_eq!(properties, [Ok(("Folder".to_string(), None)), Ok(("Folder".to_string(), None))]);
   assert_eq!(existing, [link]);
 }
 

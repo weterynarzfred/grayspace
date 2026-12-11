@@ -10,6 +10,7 @@ fn entry(name: &str, is_dir: bool, size_bytes: Option<u64>, modified_ms: Option<
     name: name.to_string(),
     path: format!("C:\\root\\{name}"),
     is_dir,
+    is_link: false,
     size_bytes,
     modified_ms,
     is_hidden: false,
@@ -158,6 +159,59 @@ fn read_sorted_directory_entries_includes_size_and_modified_time() {
   assert_eq!(file.size_bytes, Some(5));
   assert!(file.modified_ms.is_some());
   assert!(!file.is_hidden);
+}
+
+#[cfg(target_os = "windows")]
+fn create_junction(link: &std::path::Path, target: &std::path::Path) -> bool {
+  std::process::Command::new("cmd")
+    .args(["/C", "mklink", "/J"])
+    .arg(link)
+    .arg(target)
+    .output()
+    .is_ok_and(|output| output.status.success())
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_link_to_a_folder_lists_as_a_folder_and_every_link_as_a_link() {
+  let unique_id = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .expect("system time should be after unix epoch")
+    .as_nanos();
+  let test_root = std::env::temp_dir().join(format!("grayspace_listing_links_{unique_id}"));
+  for folder in ["real", "gone"] {
+    fs::create_dir_all(test_root.join(folder)).expect("should create folder");
+  }
+  fs::write(test_root.join("notes.txt"), "notes").expect("should create file");
+  let linked = create_junction(&test_root.join("junction"), &test_root.join("real"))
+    && create_junction(&test_root.join("lost"), &test_root.join("gone"));
+  fs::remove_dir(test_root.join("gone")).expect("should remove the junction's folder");
+  if !linked {
+    eprintln!("skipped: cannot create a junction here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+  // A link to a file needs Developer Mode or an elevated process.
+  let file_linked =
+    std::os::windows::fs::symlink_file(test_root.join("notes.txt"), test_root.join("notes link.txt")).is_ok();
+
+  let entries = read_sorted_directory_entries(&test_root.to_string_lossy(), ListingSort::default())
+    .expect("listing should succeed");
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  // A junction that leads nowhere still lists as a folder, as in Explorer.
+  let described: Vec<_> =
+    entries.iter().map(|entry| (entry.name.as_str(), entry.is_dir, entry.is_link, entry.size_bytes)).collect();
+  let mut expected = vec![
+    ("junction", true, true, None),
+    ("lost", true, true, None),
+    ("real", true, false, None),
+    ("notes.txt", false, false, Some(5)),
+  ];
+  if file_linked {
+    expected.insert(3, ("notes link.txt", false, true, Some(0)));
+  }
+  assert_eq!(described, expected);
 }
 
 #[test]

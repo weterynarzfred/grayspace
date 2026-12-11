@@ -617,6 +617,61 @@ fn move_merge_neither_follows_a_junction_nor_puts_it_in_the_place_of_a_folder() 
   assert!(moved.merge.expect("the move should report its merge").moved_items.is_empty());
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn copy_merge_follows_a_junction_into_the_folder_an_earlier_copy_made_of_it() {
+  let test_root = unique_test_root("grayspace_merge_copy_junction");
+  create_files(&test_root, &[
+    ("outside/plan.txt", "plan v2"),
+    ("source/photos/notes.txt", "v2"),
+    ("destination/photos/notes.txt", "v1"),
+    ("destination/photos/linked/plan.txt", "plan v1"),
+    ("destination/photos/linked/old.txt", "old"),
+    ("destination/photos/album/a.txt", "a"),
+    ("destination/photos/deep/z.txt", "outer z"),
+    ("destination/photos/deep/inner/z.txt", "inner z"),
+  ]);
+  // linked was copied before as the folder it leads to. album leads to the very folder it would
+  // merge into and deep into it: merged, they would put items in the place of themselves, or
+  // read what was just written.
+  let links = [
+    ("source/photos/linked", "outside"),
+    ("source/photos/album", "destination/photos/album"),
+    ("source/photos/deep", "destination/photos/deep/inner"),
+  ];
+  if !links.iter().all(|(link, target)| create_junction(&under(&test_root, link), &under(&test_root, target))) {
+    eprintln!("skipped: cannot create a junction here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  // Copying photos again with Replace stopped at linked, as if the copy put a link in the place
+  // of a folder, which a move does.
+  let mut progress = TransferProgress::silent();
+  let source_path = under(&test_root, "source/photos");
+  let copied = copy_item(&source_path, &test_root.join("destination"), ConflictPolicy::Replace, &mut progress);
+  let outside_tree = tree(&test_root.join("outside"));
+  let destination_tree = tree(&under(&test_root, "destination/photos"));
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert_eq!(copied, Ok(Some(under(&test_root, "destination/photos"))));
+  let left_out = ["album", "deep"].map(|name| path_string(under(&test_root, "source/photos").join(name)));
+  assert_eq!(progress.left_out_links, left_out);
+  assert_eq!(outside_tree, ["plan.txt=plan v2"]);
+  assert_eq!(destination_tree, [
+    "album/",
+    "album/a.txt=a",
+    "deep/",
+    "deep/inner/",
+    "deep/inner/z.txt=inner z",
+    "deep/z.txt=outer z",
+    "linked/",
+    "linked/old.txt=old",
+    "linked/plan.txt=plan v2",
+    "notes.txt=v2",
+  ]);
+}
+
 /// The error a copy or move with Replace stops with, if any; a move that merges reports it in its result.
 #[cfg(target_os = "windows")]
 fn transfer_replacing_error(source_path: &Path, destination_dir: &Path, is_copy: bool) -> Option<String> {
@@ -655,6 +710,34 @@ fn a_merge_never_puts_a_file_link_in_the_place_of_the_file_it_leads_to() {
     assert_eq!(error, Some(format!("Cannot replace '{}' with a link to it.", destination_file.display())));
     assert!(source_is_link, "the link should stay where it was");
     assert_eq!(destination_file_is, (false, Some("notes".to_string())), "the file should stay as it was");
+  }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_merge_never_puts_a_file_link_in_the_place_of_the_folder_it_leads_into() {
+  for is_copy in [false, true] {
+    let test_root = unique_test_root("grayspace_merge_file_link_into_folder");
+    create_files(&test_root, &[("destination/docs/notes/today.txt", "today")]);
+    fs::create_dir_all(under(&test_root, "source/docs")).expect("should create source folder");
+    let (source_link, destination_folder) =
+      (under(&test_root, "source/docs/notes"), under(&test_root, "destination/docs/notes"));
+    // A link to a file needs Developer Mode or an elevated process.
+    if std::os::windows::fs::symlink_file(destination_folder.join("today.txt"), &source_link).is_err() {
+      eprintln!("skipped: cannot create a symlink here");
+      fs::remove_dir_all(&test_root).expect("should clean up temp root");
+      return;
+    }
+
+    let error = transfer_replacing_error(&under(&test_root, "source/docs"), &test_root.join("destination"), is_copy);
+    let destination_tree = tree(&test_root.join("destination"));
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+    // A copy once left the link out as one that leads into the folder it merges into, and warned
+    // that it can't be followed.
+    let refusal = format!("Cannot replace the folder '{}' with a file or link.", destination_folder.display());
+    assert_eq!(error, Some(refusal));
+    assert_eq!(destination_tree, ["docs/", "docs/notes/", "docs/notes/today.txt=today"]);
   }
 }
 
@@ -745,7 +828,7 @@ fn looping_link_name() -> String {
 
 #[cfg(target_os = "windows")]
 #[test]
-fn copy_refuses_a_link_to_the_folder_it_copies_into() {
+fn copy_leaves_out_a_link_to_the_folder_it_copies_into() {
   let test_root = unique_test_root("grayspace_copy_link_loop");
   create_files(&test_root, &[("source/photos/new.txt", "new"), ("destination/keep.txt", "keep")]);
   let link_path = under(&test_root, "source/photos").join(looping_link_name());
@@ -755,45 +838,63 @@ fn copy_refuses_a_link_to_the_folder_it_copies_into() {
     return;
   }
 
+  let mut progress = TransferProgress::silent();
   let copied = copy_item(
     &under(&test_root, "source/photos"),
     &test_root.join("destination"),
     ConflictPolicy::Fail,
-    &mut TransferProgress::silent(),
+    &mut progress,
   );
   let destination_tree = tree(&test_root.join("destination"));
   fs::remove_dir_all(&test_root).expect("should clean up temp root");
 
-  let error = copied.expect_err("the copy should refuse to follow the link into itself");
-  assert!(error.contains(&path_string(link_path)), "the error should name the link: {error}");
-  // Like any copy that stops part way, it leaves the folder it had started.
-  assert_eq!(destination_tree, ["keep.txt=keep", "photos/"]);
+  assert_eq!(copied, Ok(Some(under(&test_root, "destination/photos"))));
+  assert_eq!(progress.left_out_links, [path_string(link_path)]);
+  assert_eq!(destination_tree, ["keep.txt=keep", "photos/", "photos/new.txt=new"]);
 }
 
 #[cfg(target_os = "windows")]
 #[test]
-fn copy_merge_refuses_a_link_to_the_folder_it_merges_into() {
+fn copy_merge_leaves_out_a_link_to_the_folder_it_merges_into() {
   let test_root = unique_test_root("grayspace_merge_link_loop");
-  create_files(&test_root, &[("source/photos/new.txt", "new"), ("destination/photos/keep.txt", "keep")]);
-  let link_path = under(&test_root, "source/photos").join(looping_link_name());
-  if !create_junction(&link_path, &under(&test_root, "destination/photos")) {
+  create_files(&test_root, &[
+    ("source/photos/new.txt", "new"),
+    ("source/photos/album/a.txt", "a"),
+    ("destination/photos/keep.txt", "keep"),
+  ]);
+  // One link among the items merged, one inside a folder the merge copies whole.
+  let link_paths = [under(&test_root, "source/photos/album"), under(&test_root, "source/photos")]
+    .map(|folder| folder.join(looping_link_name()));
+  if !link_paths.iter().all(|link_path| create_junction(link_path, &under(&test_root, "destination/photos"))) {
     eprintln!("skipped: cannot create a junction here");
     fs::remove_dir_all(&test_root).expect("should clean up temp root");
     return;
   }
 
-  let copied = copy_replacing_or_error(&under(&test_root, "source/photos"), &test_root.join("destination"));
+  let mut progress = TransferProgress::silent();
+  let copied = copy_item(
+    &under(&test_root, "source/photos"),
+    &test_root.join("destination"),
+    ConflictPolicy::Replace,
+    &mut progress,
+  );
   let destination_tree = tree(&test_root.join("destination"));
   fs::remove_dir_all(&test_root).expect("should clean up temp root");
 
-  let error = copied.expect_err("the merge should refuse to follow the link into itself");
-  assert!(error.contains(&path_string(link_path)), "the error should name the link: {error}");
-  assert_eq!(destination_tree, ["photos/", "photos/keep.txt=keep"]);
+  assert_eq!(copied, Ok(Some(under(&test_root, "destination/photos"))));
+  assert_eq!(progress.left_out_links, link_paths.map(path_string));
+  assert_eq!(destination_tree, [
+    "photos/",
+    "photos/album/",
+    "photos/album/a.txt=a",
+    "photos/keep.txt=keep",
+    "photos/new.txt=new",
+  ]);
 }
 
 #[cfg(target_os = "windows")]
 #[test]
-fn copy_and_its_byte_count_refuse_a_link_that_leads_back_to_a_folder_that_holds_it() {
+fn copy_leaves_out_and_byte_count_skips_a_link_that_leads_back_to_a_folder_that_holds_it() {
   let test_root = unique_test_root("grayspace_copy_link_cycle");
   create_files(&test_root, &[
     ("source/photos/a.txt", "a"),
@@ -821,22 +922,24 @@ fn copy_and_its_byte_count_refuse_a_link_that_leads_back_to_a_folder_that_holds_
   // Followed each time, such a link copied the folder again inside itself until Windows' limit on
   // links in one path, 32 times. Counting bytes the same way never ends once there are two.
   let copy = |source: &Path| {
-    copy_item(source, &test_root.join("destination"), ConflictPolicy::Fail, &mut TransferProgress::silent())
+    let mut progress = TransferProgress::silent();
+    let copied = copy_item(source, &test_root.join("destination"), ConflictPolicy::Fail, &mut progress);
+    (copied.map(|_| ()), progress.left_out_links)
   };
   let copied = [copy(&photos), copy(&music), copy(&books)];
-  let measured = [measure_bytes(&photos), measure_bytes(&music), measure_bytes(&books)];
-  let destination_tree = tree(&test_root.join("destination"));
+  let destination = test_root.join("destination");
+  let measure = |source: &PathBuf| measure_bytes(source, &destination.join(source.file_name().expect("named")), false);
+  let measured = [&photos, &music, &books].map(measure);
+  let destination_tree = tree(&destination);
   fs::remove_dir_all(&test_root).expect("should clean up temp root");
 
-  let refusal =
-    |link: PathBuf| Err(format!("Cannot copy the link '{}': it leads back to a folder that holds it.", link.display()));
+  let left_out = |link: PathBuf| (Ok(()), vec![path_string(link)]);
   assert_eq!(copied, [
-    refusal(photos.join("back")),
-    refusal(music.join("to_videos").join("to_music")),
-    refusal(books.join("to_shelf").join("self")),
+    left_out(photos.join("back")),
+    left_out(music.join("to_videos").join("to_music")),
+    left_out(books.join("to_shelf").join("self")),
   ]);
   assert_eq!(measured, [1, 2, 2]);
-  // Like any copy that stops part way, each leaves what it had copied.
   assert_eq!(destination_tree, [
     "books/",
     "books/d.txt=d",

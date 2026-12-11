@@ -26,9 +26,10 @@ pub(super) fn replace_item(
   progress: &mut TransferProgress,
 ) -> Result<(), String> {
   let staged_path = free_staging_path(destination_path);
+  let left_out_before = progress.left_out_links.len();
   let staged_is_copy = match transfer {
     Transfer::Copy => {
-      copy_to_free_path(source_path, &staged_path, progress)?;
+      copy_to_free_path(source_path, &staged_path, true, progress)?;
       true
     }
     Transfer::Move(move_step) => move_step(source_path, &staged_path, progress)?,
@@ -40,6 +41,10 @@ pub(super) fn replace_item(
     } else {
       fs::rename(&staged_path, source_path).map_err(|error| path_error(&staged_path, error))
     };
+    if undone.is_ok() {
+      // What the staged copy left out went with it.
+      progress.left_out_links.truncate(left_out_before);
+    }
     let trash_error = path_error(destination_path, error);
     return Err(match undone {
       Ok(()) => trash_error,

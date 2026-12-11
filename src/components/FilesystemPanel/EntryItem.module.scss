@@ -125,6 +125,14 @@
   margin-right: 0.5rem;
 }
 
+// A link's icon or thumbnail, with the link badge over it.
+.linkedPreview {
+  --link-badge-size: calc(var(--entry-thumbnail-size, 32px) * 0.45);
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 auto;
+}
+
 .entryName {
   overflow: hidden;
   text-overflow: ellipsis;

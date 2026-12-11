@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { resolveFilesystemIconClass } from "./fileIconResolver";
 import { DETAILS_COLUMNS } from "./filesystemEntryDetails";
+import LinkBadge from "./LinkBadge";
 import styles from "./EntryItem.module.scss";
 
 function handleExpanderDoubleClick(event) {
@@ -61,21 +62,25 @@ export function EntryIndent({ depth }) {
   </span>;
 }
 
-function getEntryPreviewNode(thumbnailSrc, entryIconClassName) {
-  if (thumbnailSrc) {
-    return <img
+function getEntryPreviewNode(thumbnailSrc, entryIconClassName, isLink) {
+  const preview = thumbnailSrc
+    ? <img
       src={thumbnailSrc}
       alt=""
       aria-hidden
       draggable={false}
       className={styles.entryThumbnail}
+    />
+    : <span
+      className={`${styles.entryIcon} icon ${entryIconClassName}`}
+      aria-hidden
     />;
-  }
+  if (!isLink) return preview;
 
-  return <span
-    className={`${styles.entryIcon} icon ${entryIconClassName}`}
-    aria-hidden
-  />;
+  return <span className={styles.linkedPreview}>
+    {preview}
+    <LinkBadge />
+  </span>;
 }
 
 function getEntryTrailingNode(meta, details) {
@@ -117,6 +122,7 @@ function EntryItem({
   isSelected = false,
   isFile = false,
   isDirectory = false,
+  isLink = false,
   nestingDepth = 0,
   showExpander = false,
   isExpanded = false,
@@ -221,7 +227,7 @@ function EntryItem({
   }
 
   const indent = <EntryIndent depth={nestingDepth} />;
-  const entryPreview = getEntryPreviewNode(thumbnailSrc, entryIconClassName);
+  const entryPreview = getEntryPreviewNode(thumbnailSrc, entryIconClassName, isLink);
   const trailing = getEntryTrailingNode(meta, details);
   const contextAttributes = getEntryContextAttributes({
     contextKind,

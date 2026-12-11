@@ -23,7 +23,8 @@ function describeSearch({ query, status, error, resultCount, skipsFolders }) {
 
 function getDragOverlayMeta(entries, entry) {
   if (entries.length > 1) return "Selection";
-  return entry?.is_dir ? "Folder" : "File";
+  const kind = entry?.is_dir ? "Folder" : "File";
+  return entry?.is_link ? `${kind} link` : kind;
 }
 
 export default function FilesystemPanelListContent({

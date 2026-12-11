@@ -307,7 +307,7 @@ describe("filesystemOperationRunners", () => {
         filesystem_transfer_conflicts: () => [],
         import_paths: () => {
           progressDuringCopy = getTabOperations(TAB_ID).running.progress;
-          return { copiedPaths: ["C:\\Archive\\a.txt", "C:\\Archive\\b.txt"], skippedPaths: [] };
+          return { copiedPaths: ["C:\\Archive\\a.txt", "C:\\Archive\\b.txt"], skippedPaths: [], leftOutLinks: [] };
         },
       });
 
@@ -363,6 +363,95 @@ describe("filesystemOperationRunners", () => {
       expect(pushNotification.mock.calls).toEqual([
         [{ title: "Copy failed", message: "Access is denied. (os error 5)", tone: "error", takeFocus: false }],
         [{ title: "Import failed", message: "Access is denied. (os error 5)", tone: "error", takeFocus: false }],
+      ]);
+    });
+
+    it("names the links the copy left out in a warning that takes no focus, and is done", async () => {
+      const leftOutLinks = ["My Music", "My Pictures", "My Videos", "Old"]
+        .map((name) => `C:\\Users\\Documents\\${name}`);
+      const pushNotification = vi.fn();
+      const copyLeavingOut = async (links, sourcePaths = ["C:\\Users\\Documents"]) => {
+        mockBackend({
+          filesystem_transfer_conflicts: () => [],
+          import_paths: () => ({ copiedPaths: ["D:\\Backup\\Documents"], skippedPaths: [], leftOutLinks: links }),
+        });
+        const { outcome } = await runAsOperation((record) => runCopy(record, {
+          sourcePaths,
+          destinationDir: "D:\\Backup",
+          pushNotification,
+        }));
+        return outcome;
+      };
+
+      const outcomes = [
+        await copyLeavingOut(leftOutLinks.slice(0, 1)),
+        await copyLeavingOut(leftOutLinks),
+        await copyLeavingOut([]),
+        // Named from the copied item on, links at one place in two copied items tell apart.
+        await copyLeavingOut(
+          ["D:\\Projects\\A\\build\\cache", "D:\\Projects\\B\\build\\cache"],
+          ["D:\\Projects\\A", "D:\\Projects\\B"],
+        ),
+        // A pasted path may end in a separator or use forward slashes, which the backend keeps,
+        // and a source whose name starts another's holds none of its links.
+        await copyLeavingOut(
+          ["C:\\Users\\Me\\Documents\\My Music", "D:\\Music Backup\\2024\\Old", "E:/Shared/Photos/Old"],
+          ["C:\\Users\\Me\\Documents\\", "D:\\Music", "D:\\Music Backup\\2024", "E:/Shared/Photos/"],
+        ),
+      ];
+
+      const leftOut = (count, names) => [{
+        title: `Left out ${count} ${count === 1 ? "link" : "links"}`,
+        message: `${names} can't be followed.`,
+        tone: "warning",
+        takeFocus: false,
+      }];
+      expect(outcomes).toEqual(["done", "done", "done", "done", "done"]);
+      expect(pushNotification.mock.calls).toEqual([
+        leftOut(1, "Documents\\My Music"),
+        leftOut(4, "Documents\\My Music, Documents\\My Pictures, Documents\\My Videos and 1 more"),
+        leftOut(2, "A\\build\\cache, B\\build\\cache"),
+        leftOut(3, "Documents\\My Music, 2024\\Old, Photos\\Old"),
+      ]);
+    });
+
+    it("still names the links left out of what a copy did before it failed or was cancelled", async () => {
+      const pushNotification = vi.fn();
+      const copyStoppingAt = async (error, { cancel = false } = {}) => {
+        mockBackend({
+          filesystem_transfer_conflicts: () => [],
+          filesystem_transfer_cancel: () => null,
+          import_paths: () => {
+            if (cancel) cancelRunningOperation();
+            return {
+              copiedPaths: ["D:\\Backup\\Documents"],
+              skippedPaths: [],
+              leftOutLinks: ["C:\\Users\\Documents\\Old"],
+              error,
+            };
+          },
+        });
+        const { outcome } = await runAsOperation((record) => runCopy(record, {
+          sourcePaths: ["C:\\Users\\Documents", "C:\\Users\\locked.txt"],
+          destinationDir: "D:\\Backup",
+          pushNotification,
+        }));
+        return outcome;
+      };
+
+      const outcomes = [
+        await copyStoppingAt("Access is denied. (os error 5)"),
+        await copyStoppingAt("The transfer was cancelled.", { cancel: true }),
+      ];
+
+      const leftOut = [
+        { title: "Left out 1 link", message: "Documents\\Old can't be followed.", tone: "warning", takeFocus: false },
+      ];
+      expect(outcomes).toEqual(["failed", "cancelled"]);
+      expect(pushNotification.mock.calls).toEqual([
+        leftOut,
+        [{ title: "Copy failed", message: "Access is denied. (os error 5)", tone: "error", takeFocus: false }],
+        leftOut,
       ]);
     });
 

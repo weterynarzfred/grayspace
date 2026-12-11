@@ -1,6 +1,6 @@
 use super::naming::{is_same_entry, is_within_entry, path_conflicts_with_existing, resolve_non_conflicting_create_name};
 use merge::{is_folder_merge, merge_copy, merge_move, MergeRecord};
-use replace::{replace_item, Transfer};
+use replace::{free_staging_path, replace_item, Transfer};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -56,11 +56,15 @@ struct TransferProgressPayload {
   items_total: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportPathsResult {
   pub(super) copied_paths: Vec<String>,
   skipped_paths: Vec<String>,
+  /// Links inside the copied folders that the copy could not follow and left out.
+  left_out_links: Vec<String>,
+  /// Why the copy stopped part way; what it copied, skipped and left out until then is above.
+  error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -92,6 +96,8 @@ pub(super) struct TransferProgress {
   items_done: usize,
   items_total: usize,
   last_emit: Instant,
+  /// The links a copy left out (see `copy_path_recursive`).
+  left_out_links: Vec<String>,
 }
 
 impl TransferProgress {
@@ -104,6 +110,7 @@ impl TransferProgress {
       items_done: 0,
       items_total: 0,
       last_emit: Instant::now(),
+      left_out_links: Vec::new(),
     }
   }
 
@@ -200,17 +207,46 @@ fn remove_path(path: &Path) -> Result<(), String> {
   }
 }
 
-fn measure_bytes(path: &Path) -> u64 {
+/// The bytes a copy of `path` to `destination_path` writes. Only a merge (`merging`) writes into
+/// what is there already. Below any other copy nothing is there yet, so only a link makes the count
+/// look there (see `links_into_the_copy`): a look per folder would take a round trip each on a
+/// network drive.
+fn measure_bytes(path: &Path, destination_path: &Path, merging: bool) -> u64 {
   if !path.is_dir() {
     return fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
   }
-  // The copy refuses such a link. Followed, two in one folder would count about 2^32 paths.
-  if loops_back(path) {
+  // A copy leaves such a link out and a move refuses it. Followed, two links in one folder that
+  // lead back would count about 2^32 paths.
+  if cannot_follow(path, destination_path) {
     return 0;
   }
+  // A merge merges a folder into a real folder of its name, and copies one that takes the place of
+  // a file or link beside it first (see `replace_item`), so what it holds is written there, not
+  // through a link it replaces.
+  let there = if merging { fs::symlink_metadata(destination_path).ok() } else { None };
+  let (written_path, merging) = match there {
+    Some(metadata) if metadata.is_dir() => (destination_path.to_path_buf(), true),
+    Some(_) => (free_staging_path(destination_path), false),
+    None => (destination_path.to_path_buf(), false),
+  };
   fs::read_dir(path)
-    .map(|read_dir| read_dir.flatten().map(|entry| measure_bytes(&entry.path())).sum())
+    .map(|read_dir| {
+      let measure = |entry: fs::DirEntry| measure_bytes(&entry.path(), &written_path.join(entry.file_name()), merging);
+      read_dir.flatten().map(measure).sum()
+    })
     .unwrap_or(0)
+}
+
+/// The bytes a copy of `source_path` into `destination_dir_path` writes. Where it writes decides
+/// which links it leaves out: a merge writes into the folder of its name, any other copy a new
+/// item (under a free name for Keep both, staged beside the old item for Replace).
+fn measure_copy(source_path: &Path, destination_dir_path: &Path, policy: ConflictPolicy) -> u64 {
+  match resolve_destination(source_path, destination_dir_path, None, policy, true) {
+    Ok(Destination::Free(path)) => measure_bytes(source_path, &path, false),
+    Ok(Destination::Merge(path)) => measure_bytes(source_path, &path, true),
+    Ok(Destination::Replace(path)) => measure_bytes(source_path, &free_staging_path(&path), false),
+    Ok(Destination::AlreadyThere) | Err(_) => 0,
+  }
 }
 
 #[cfg(target_os = "windows")]
@@ -286,11 +322,16 @@ fn copy_file_with_progress(
   Ok(())
 }
 
-/// Copies a link to a folder as the folder it leads to, like Explorer, except one that would copy
-/// the copy into itself or a folder into itself.
+/// Copies a link to a folder as the folder it leads to, as Explorer copies the item it is given,
+/// except one that would copy the copy into itself or a folder into itself. Explorer makes a link
+/// inside a folder an empty folder; this copies what it leads to as well, but leaves out a link it
+/// can't follow (see `cannot_follow`) and lists it in `progress.left_out_links`. A move across
+/// drives (`is_copy` false) fails on such a link instead, as it removes the source once copied, and
+/// the link with it.
 pub(super) fn copy_path_recursive(
   source_path: &Path,
   destination_path: &Path,
+  is_copy: bool,
   progress: &mut TransferProgress,
 ) -> Result<(), String> {
   progress.check_cancelled()?;
@@ -314,24 +355,49 @@ pub(super) fn copy_path_recursive(
   let read_dir = fs::read_dir(source_path).map_err(|error| path_error(source_path, error))?;
   for entry in read_dir {
     let source_entry = entry.map_err(|error| path_error(source_path, error))?;
-    copy_path_recursive(
-      &source_entry.path(),
-      &destination_path.join(source_entry.file_name()),
-      progress,
-    )?;
+    let (child_path, child_destination_path) = (source_entry.path(), destination_path.join(source_entry.file_name()));
+    if is_copy && cannot_follow(&child_path, &child_destination_path) {
+      progress.left_out_links.push(child_path.to_string_lossy().to_string());
+      continue;
+    }
+    copy_path_recursive(&child_path, &child_destination_path, is_copy, progress)?;
   }
   Ok(())
 }
 
+/// A link a copy can't follow: one that leads nowhere, to a folder it can't list (as Windows'
+/// compatibility junctions, like Documents\My Music, are made to be), to a folder that holds the
+/// copy, or back to one that holds the link.
+pub(super) fn cannot_follow(source_path: &Path, destination_path: &Path) -> bool {
+  is_link(source_path)
+    && (fs::metadata(source_path).is_err()
+      || (source_path.is_dir() && fs::read_dir(source_path).is_err())
+      || links_into_the_copy(source_path, destination_path)
+      || loops_back(source_path))
+}
+
 /// A link to a folder that holds the folder being written: copying it would copy the copy again
-/// inside itself, without end.
+/// inside itself, without end. A merge writes into the destination folder itself, so there a link
+/// to that very folder, or into it, counts too: merged, it would put items in the place of
+/// themselves, or read what it has just written.
 fn links_into_the_copy(source_path: &Path, destination_path: &Path) -> bool {
-  if !is_link(source_path) {
+  // A link to a file is copied as the file; in the place of a folder, a merge refuses it (see
+  // `replace_child`).
+  if !is_link(source_path) || !source_path.is_dir() {
     return false;
   }
-  let target = fs::canonicalize(source_path);
-  let destination_dir = destination_path.parent().map(fs::canonicalize);
-  matches!((target, destination_dir), (Ok(target), Some(Ok(dir))) if dir.starts_with(&target))
+  let Ok(target) = fs::canonicalize(source_path) else {
+    return false;
+  };
+  if is_real_dir(destination_path) {
+    return fs::canonicalize(destination_path).is_ok_and(|dir| dir.starts_with(&target) || target.starts_with(&dir));
+  }
+  // While the bytes to copy are counted, the folder being written isn't there yet: the nearest
+  // folder above it that is decides.
+  destination_path
+    .parent()
+    .and_then(|dir| dir.ancestors().find_map(|folder| fs::canonicalize(folder).ok()))
+    .is_some_and(|dir| dir.starts_with(&target))
 }
 
 /// A link to a folder that holds it, as reached through the links before it: copying it would
@@ -542,8 +608,8 @@ pub(super) fn copy_across_devices(
   destination_path: &Path,
   progress: &mut TransferProgress,
 ) -> Result<bool, String> {
-  progress.bytes_total += measure_bytes(source_path);
-  copy_to_free_path(source_path, destination_path, progress)?;
+  progress.bytes_total += measure_bytes(source_path, destination_path, false);
+  copy_to_free_path(source_path, destination_path, false, progress)?;
   Ok(true)
 }
 
@@ -552,13 +618,18 @@ pub(super) fn copy_across_devices(
 fn copy_to_free_path(
   source_path: &Path,
   destination_path: &Path,
+  is_copy: bool,
   progress: &mut TransferProgress,
 ) -> Result<(), String> {
   if fs::symlink_metadata(destination_path).is_ok() {
     return Err(already_exists_error(destination_path));
   }
-  if let Err(copy_error) = copy_path_recursive(source_path, destination_path, progress) {
-    let _ = remove_path(destination_path);
+  let left_out_before = progress.left_out_links.len();
+  if let Err(copy_error) = copy_path_recursive(source_path, destination_path, is_copy, progress) {
+    // What it left out goes with it, unless it stays.
+    if remove_path(destination_path).is_ok() {
+      progress.left_out_links.truncate(left_out_before);
+    }
     return Err(copy_error);
   }
   Ok(())
@@ -587,7 +658,7 @@ pub(super) fn copy_item(
   let destination_path = match resolve_destination(source_path, destination_dir_path, None, policy, true)? {
     Destination::AlreadyThere => return Ok(None),
     Destination::Free(destination_path) => {
-      copy_path_recursive(source_path, &destination_path, progress)?;
+      copy_path_recursive(source_path, &destination_path, true, progress)?;
       destination_path
     }
     Destination::Replace(destination_path) => {
@@ -687,17 +758,22 @@ pub(super) fn import_paths_core(
   if !destination_dir_path.is_dir() {
     return Err("The destination must be an existing folder.".to_string());
   }
-  progress.bytes_total = paths.iter().map(|path| measure_bytes(Path::new(path))).sum();
+  progress.bytes_total = paths.iter().map(|path| measure_copy(Path::new(path), destination_dir_path, policy)).sum();
   progress.emit(true);
 
-  let mut result = ImportPathsResult { copied_paths: Vec::new(), skipped_paths: Vec::new() };
+  let mut result = ImportPathsResult::default();
   for source in paths {
-    match copy_item(Path::new(source), destination_dir_path, policy, progress)? {
-      Some(destination_path) => result.copied_paths.push(destination_path.to_string_lossy().to_string()),
-      None => result.skipped_paths.push(source.clone()),
+    match copy_item(Path::new(source), destination_dir_path, policy, progress) {
+      Ok(Some(destination_path)) => result.copied_paths.push(destination_path.to_string_lossy().to_string()),
+      Ok(None) => result.skipped_paths.push(source.clone()),
+      Err(error) => {
+        result.error = Some(error);
+        break;
+      }
     }
     progress.finish_item();
   }
+  result.left_out_links = std::mem::take(&mut progress.left_out_links);
   Ok(result)
 }
 

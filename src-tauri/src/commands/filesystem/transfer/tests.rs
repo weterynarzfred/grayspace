@@ -21,9 +21,10 @@ fn move_path(source: &str, destination_dir: &str) -> Result<(), String> {
     .map(|_| ())
 }
 
+/// The copy's error, also one it stopped at part way.
 fn import_paths(paths: Vec<String>, destination_dir: &str) -> Result<(), String> {
   import_paths_core(&paths, Path::new(destination_dir), ConflictPolicy::Fail, &mut TransferProgress::silent())
-    .map(|_| ())
+    .and_then(|result| result.error.map_or(Ok(()), Err))
 }
 
 fn delete_paths(paths: Vec<String>) -> Result<(), String> {
@@ -232,6 +233,28 @@ fn delete_paths_skips_missing_paths_and_trashes_the_rest() {
   assert!(!file_path.exists(), "file after the missing path should be removed");
 
   fs::remove_dir_all(&test_root).expect("should clean up temp root");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn delete_paths_sends_a_link_to_a_folder_to_the_recycle_bin_without_what_it_leads_to() {
+  let test_root = unique_test_root("grayspace_delete_junction");
+  let (photos, link) = (test_root.join("photos"), test_root.join("photos link"));
+  fs::create_dir_all(&photos).expect("should create folder");
+  fs::write(photos.join("photo.txt"), "photo").expect("should create file");
+  if !create_junction(&link, &photos) {
+    eprintln!("skipped: cannot create a junction here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  // Listed as a folder, a link still goes as Explorer deletes it: by itself.
+  let deleted = delete_paths(vec![path_string(&link)]);
+  let items = [listing(&test_root), listing(&photos)];
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert_eq!(deleted, Ok(()));
+  assert_eq!(items, [["photos/"], ["photo.txt=photo"]]);
 }
 
 #[test]
@@ -976,4 +999,394 @@ fn a_name_with_a_wildcard_names_no_item() {
   fs::remove_dir_all(&test_root).expect("should clean up temp root");
 
   assert_eq!(same, [false; 5]);
+}
+
+/// A junction made like Windows' compatibility junctions (Documents\My Music): it opens, but
+/// listing it is denied to everyone. fs::remove_dir_all fails on it; fs::remove_dir takes it away.
+#[cfg(target_os = "windows")]
+fn create_unlistable_junction(link: &Path, target: &Path) -> bool {
+  create_junction(link, target)
+    && std::process::Command::new("icacls")
+      .arg(link)
+      .args(["/deny", "*S-1-1-0:(RD)", "/L"])
+      .output()
+      .is_ok_and(|output| output.status.success())
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_copy_leaves_out_the_links_inside_it_that_it_cannot_follow() {
+  let test_root = unique_test_root("grayspace_copy_unfollowable_links");
+  let documents = test_root.join("Documents");
+  for folder in ["Documents", "destination", "replacing", "Music", "Photos", "gone"] {
+    fs::create_dir_all(test_root.join(folder)).expect("should create folder");
+  }
+  fs::write(documents.join("notes.txt"), "notes").expect("should create file");
+  fs::write(test_root.join("replacing").join("Documents"), "old").expect("should create file");
+  fs::write(test_root.join("Music").join("song.txt"), "song").expect("should create file");
+  fs::write(test_root.join("Photos").join("photo.txt"), "photo").expect("should create file");
+  let my_music = documents.join("My Music");
+  let linked = create_unlistable_junction(&my_music, &test_root.join("Music"))
+    && create_junction(&documents.join("Old"), &test_root.join("gone"))
+    && create_junction(&documents.join("Back"), &documents)
+    && create_junction(&documents.join("Photos"), &test_root.join("Photos"));
+  fs::remove_dir(test_root.join("gone")).expect("should remove the junction's folder");
+  if !linked {
+    eprintln!("skipped: cannot create the junctions here");
+    let _ = fs::remove_dir(&my_music);
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  // A copy of Documents stopped at My Music. The copy still follows a link it can follow, also when
+  // it takes the place of an item with its name.
+  let copy_into = |destination_dir: &Path, policy: ConflictPolicy| {
+    let mut progress = TransferProgress::silent();
+    let left_out = import_paths_core(&[path_string(&documents)], destination_dir, policy, &mut progress)
+      .and_then(|result| result.error.map_or(Ok(result.left_out_links), Err));
+    // A folder a wrong copy didn't make lists as empty: a panic here would leave the unlistable
+    // junction behind, which fs::remove_dir_all can't delete.
+    let list = |dir: &Path| if dir.is_dir() { listing(dir) } else { Vec::new() };
+    let copied_documents = destination_dir.join("Documents");
+    let copied_items = [list(&copied_documents), list(&copied_documents.join("Photos"))];
+    (left_out, copied_items, progress.bytes_done, progress.bytes_total)
+  };
+  let copies = [
+    copy_into(&test_root.join("destination"), ConflictPolicy::Fail),
+    copy_into(&test_root.join("replacing"), ConflictPolicy::Replace),
+  ];
+  let _ = fs::remove_dir(&my_music);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  for (left_out, copied_items, bytes_done, bytes_total) in copies {
+    assert_eq!(left_out, Ok(["Back", "My Music", "Old"].map(|name| path_string(&documents.join(name))).to_vec()));
+    assert_eq!(copied_items, [vec!["Photos/", "notes.txt=notes"], vec!["photo.txt=photo"]]);
+    assert_eq!((bytes_done, bytes_total), (10, 10));
+  }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_copy_stops_at_a_real_folder_it_cannot_list_and_tells_what_it_left_out_until_then() {
+  let test_root = unique_test_root("grayspace_copy_unlistable_folder");
+  let (documents, music) = (test_root.join("Documents"), test_root.join("Music"));
+  let (locked, destination_dir) = (music.join("locked"), test_root.join("destination"));
+  for folder in [&documents, &locked, &destination_dir, &test_root.join("gone")] {
+    fs::create_dir_all(folder).expect("should create folder");
+  }
+  fs::write(documents.join("notes.txt"), "notes").expect("should create file");
+  let icacls = |args: &[&str]| {
+    std::process::Command::new("icacls")
+      .arg(&locked)
+      .args(args)
+      .output()
+      .is_ok_and(|output| output.status.success())
+  };
+  let ready = create_junction(&documents.join("Old"), &test_root.join("gone")) && icacls(&["/deny", "*S-1-1-0:(RD)"]);
+  fs::remove_dir(test_root.join("gone")).expect("should remove the junction's folder");
+  if !ready {
+    eprintln!("skipped: cannot create the junction or deny listing here");
+    icacls(&["/remove:d", "*S-1-1-0"]);
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  // What a link leads to stays where it is; a folder left out would be lost from the copy. What
+  // was copied before the error stays, and so does the word about the links left out of it.
+  let mut progress = TransferProgress::silent();
+  let sources = [path_string(&documents), path_string(&music)];
+  let copied = import_paths_core(&sources, &destination_dir, ConflictPolicy::Fail, &mut progress);
+  icacls(&["/remove:d", "*S-1-1-0"]);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  let result = copied.expect("the copy should tell how far it got");
+  assert_eq!(result.copied_paths, [path_string(&destination_dir.join("Documents"))]);
+  assert_eq!(result.left_out_links, [path_string(&documents.join("Old"))]);
+  let error = result.error.expect("the copy should stop at the folder");
+  assert!(error.starts_with(&format!("'{}': ", locked.display())) && error.ends_with("(os error 5)"), "{error}");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_copy_counts_the_bytes_a_link_brings_in_and_none_for_a_link_it_leaves_out() {
+  let test_root = unique_test_root("grayspace_copy_link_bytes");
+  let (project, backup) = (test_root.join("Project"), test_root.join("Backup"));
+  let earlier_copy = backup.join("again").join("Project");
+  for folder in [&project, &earlier_copy, &backup.join("linked")] {
+    fs::create_dir_all(folder).expect("should create folder");
+  }
+  fs::write(project.join("notes.txt"), "notes").expect("should create file");
+  fs::write(backup.join("archive.bin"), [0u8; 1000]).expect("should create file");
+  fs::write(earlier_copy.join("old.bin"), [0u8; 100]).expect("should create file");
+  // backup link leads to a folder that holds every copy below; previous leads to the earlier copy,
+  // which only a merge writes into. In linked, a link to the earlier copy has the copy's name: a
+  // Replace swaps it for a new copy.
+  let linked = create_junction(&project.join("backup link"), &backup)
+    && create_junction(&project.join("previous"), &earlier_copy)
+    && create_junction(&backup.join("linked").join("Project"), &earlier_copy);
+  if !linked {
+    eprintln!("skipped: cannot create the junctions here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  // The count followed the links the copy left out, and the copy ended near 0%. Counting as if
+  // every copy merged into the folder of its name, Keep both and the swap ended far past 100%.
+  let copy_into = |destination_dir: &Path, policy: ConflictPolicy| {
+    let mut progress = TransferProgress::silent();
+    let left_out = import_paths_core(&[path_string(&project)], destination_dir, policy, &mut progress)
+      .and_then(|result| result.error.map_or(Ok(result.left_out_links), Err));
+    (left_out, progress.bytes_done, progress.bytes_total)
+  };
+  let copies = [
+    copy_into(&backup, ConflictPolicy::Fail),
+    copy_into(&backup.join("again"), ConflictPolicy::KeepBoth),
+    copy_into(&backup.join("linked"), ConflictPolicy::Replace),
+    copy_into(&backup.join("again"), ConflictPolicy::Replace),
+  ];
+  let swapped_in = fs::symlink_metadata(backup.join("linked").join("Project")).is_ok_and(|metadata| metadata.is_dir());
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  let left_out = |names: &[&str]| Ok(names.iter().map(|name| path_string(&project.join(name))).collect::<Vec<_>>());
+  assert_eq!(copies, [
+    (left_out(&["backup link"]), 105, 105),
+    (left_out(&["backup link"]), 105, 105),
+    (left_out(&["backup link"]), 105, 105),
+    (left_out(&["backup link", "previous"]), 5, 5),
+  ]);
+  assert!(swapped_in);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_merge_counts_the_bytes_of_a_folder_it_puts_in_place_of_a_link() {
+  let test_root = unique_test_root("grayspace_merge_staged_bytes");
+  let (library, music) = (test_root.join("Library").join("Playlists"), test_root.join("Music"));
+  let destination_dir = test_root.join("destination");
+  for folder in [&library, &music.join("Playlists"), &destination_dir.join("Music")] {
+    fs::create_dir_all(folder).expect("should create folder");
+  }
+  fs::write(library.join("all.m3u"), [0u8; 1000]).expect("should create file");
+  fs::write(music.join("Playlists").join("new.m3u"), "new").expect("should create file");
+  // The destination's Playlists is a link to the library's. The copied Playlists, a real folder,
+  // holds a link to the library's too, and one to the destination.
+  let linked = create_junction(&destination_dir.join("Music").join("Playlists"), &library)
+    && create_junction(&music.join("Playlists").join("library"), &library)
+    && create_junction(&music.join("Playlists").join("up"), &destination_dir);
+  if !linked {
+    eprintln!("skipped: cannot create the junctions here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  // The merge copies Playlists beside the link it replaces, so the copy follows library and leaves
+  // up out. The count went through the link instead, took library for a link into the copy, and
+  // the copy ended at 33433%.
+  let mut progress = TransferProgress::silent();
+  let left_out = import_paths_core(&[path_string(&music)], &destination_dir, ConflictPolicy::Replace, &mut progress)
+    .and_then(|result| result.error.map_or(Ok(result.left_out_links), Err));
+  let copied_playlists = listing(&destination_dir.join("Music").join("Playlists"));
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert_eq!(left_out, Ok(vec![path_string(&music.join("Playlists").join("up"))]));
+  assert_eq!(copied_playlists, ["library/", "new.m3u=new"]);
+  assert_eq!((progress.bytes_done, progress.bytes_total), (1003, 1003));
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_replace_counts_the_bytes_of_a_folder_link_it_puts_in_place_of_a_folder() {
+  let test_root = unique_test_root("grayspace_replace_link_bytes");
+  let (library, backup) = (test_root.join("Library").join("Photos"), test_root.join("Backup"));
+  let old_photos = backup.join("Photos");
+  for folder in [&library, &old_photos] {
+    fs::create_dir_all(folder).expect("should create folder");
+  }
+  fs::write(library.join("new.jpg"), "new").expect("should create file");
+  fs::write(old_photos.join("old.jpg"), [0u8; 1000]).expect("should create file");
+  // Photos, a link to the library's, takes the place of a real folder of its name. The library
+  // holds a link to that old folder, which the copy follows before the old folder goes.
+  let linked = create_junction(&test_root.join("Photos"), &library)
+    && create_junction(&library.join("previous"), &old_photos);
+  if !linked {
+    eprintln!("skipped: cannot create the junctions here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  // Counted as if it merged into the old folder, previous was a link into the copy.
+  let mut progress = TransferProgress::silent();
+  let photos = path_string(&test_root.join("Photos"));
+  let left_out = import_paths_core(&[photos], &backup, ConflictPolicy::Replace, &mut progress)
+    .and_then(|result| result.error.map_or(Ok(result.left_out_links), Err));
+  let copied_photos = listing(&old_photos);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert_eq!(left_out, Ok(Vec::new()));
+  assert_eq!(copied_photos, ["new.jpg=new", "previous/"]);
+  assert_eq!((progress.bytes_done, progress.bytes_total), (1003, 1003));
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_replace_that_takes_back_its_staged_copy_reports_no_links_left_out_of_it() {
+  use std::os::windows::fs::OpenOptionsExt;
+
+  let test_root = unique_test_root("grayspace_replace_left_out_links");
+  let (kept, docs, photos) = (test_root.join("Kept"), test_root.join("Docs"), test_root.join("Photos"));
+  let (zlocked, gone) = (docs.join("zlocked"), test_root.join("gone"));
+  for folder in [&kept, &zlocked, &photos, &gone, &test_root.join("replacing"), &test_root.join("locked")] {
+    fs::create_dir_all(folder).expect("should create folder");
+  }
+  fs::write(photos.join("photo.txt"), "photo").expect("should create file");
+  let old_items = [test_root.join("replacing").join("Docs"), test_root.join("locked").join("Photos")];
+  for old_item in &old_items {
+    fs::write(old_item, "old").expect("should create file");
+  }
+  let icacls = |args: &[&str]| {
+    std::process::Command::new("icacls")
+      .arg(&zlocked)
+      .args(args)
+      .output()
+      .is_ok_and(|output| output.status.success())
+  };
+  let ready = [&kept, &docs, &photos].iter().all(|folder| create_junction(&folder.join("Old"), &gone))
+    && icacls(&["/deny", "*S-1-1-0:(RD)"]);
+  fs::remove_dir(&gone).expect("should remove the junctions' folder");
+  if !ready {
+    eprintln!("skipped: cannot create the junctions or deny listing here");
+    icacls(&["/remove:d", "*S-1-1-0"]);
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  // Each staged copy left Old out and was then removed: its copy failed at zlocked, or the old
+  // item, held open, couldn't go to the Recycle Bin. The warning named a link of a copy now gone.
+  // Kept, copied before it and kept, still has its Old named.
+  let replace_into = |sources: [&PathBuf; 2], destination_dir: &Path| {
+    let mut progress = TransferProgress::silent();
+    let sources = sources.map(|source| path_string(source));
+    import_paths_core(&sources, destination_dir, ConflictPolicy::Replace, &mut progress)
+      .map(|result| (result.copied_paths.len(), result.left_out_links, result.error.is_some()))
+  };
+  let failed_copy = replace_into([&kept, &docs], &test_root.join("replacing"));
+  // Only that copy needs zlocked unlistable, and a failed lock below must not leave it so.
+  icacls(&["/remove:d", "*S-1-1-0"]);
+  let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&old_items[1]).expect("should lock the file");
+  let failed_recycle = replace_into([&kept, &photos], &test_root.join("locked"));
+  drop(lock);
+  let old_contents = old_items.each_ref().map(|old_item| fs::read_to_string(old_item).unwrap_or_default());
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  let kept_named = Ok((1, vec![path_string(&kept.join("Old"))], true));
+  assert_eq!([failed_copy, failed_recycle], [kept_named.clone(), kept_named]);
+  assert_eq!(old_contents, ["old", "old"]);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_replace_whose_staged_copy_stays_still_names_the_links_left_out_of_it() {
+  let test_root = unique_test_root("grayspace_replace_stuck_staging");
+  let (docs, photos, stuck) = (test_root.join("Docs"), test_root.join("Photos"), test_root.join("stuck"));
+  let (zlocked, gone) = (docs.join("zlocked"), test_root.join("gone"));
+  for folder in [&zlocked, &photos, &stuck, &gone] {
+    fs::create_dir_all(folder).expect("should create folder");
+  }
+  fs::write(photos.join("photo.txt"), "photo").expect("should create file");
+  for name in ["Docs", "Photos"] {
+    fs::write(stuck.join(name), "old").expect("should create file");
+  }
+  let icacls = |path: &Path, args: &[&str]| {
+    std::process::Command::new("icacls")
+      .arg(path)
+      .args(args)
+      .output()
+      .is_ok_and(|output| output.status.success())
+  };
+  let remove_denials = || {
+    for path in [&zlocked, &stuck] {
+      icacls(path, &["/remove:d", "*S-1-1-0"]);
+    }
+  };
+  // Nothing in stuck can be deleted: neither its old items nor the staged copies made in it.
+  let ready = create_junction(&docs.join("Old"), &gone)
+    && create_junction(&photos.join("Old"), &gone)
+    && icacls(&zlocked, &["/deny", "*S-1-1-0:(RD)"])
+    && icacls(&stuck, &["/deny", "*S-1-1-0:(OI)(CI)(DE,DC)"]);
+  fs::remove_dir(&gone).expect("should remove the junctions' folder");
+  if !ready {
+    eprintln!("skipped: cannot create the junctions or deny access here");
+    remove_denials();
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  // The copy of Docs failed at zlocked; that of Photos was made, but the old Photos couldn't go to
+  // the Recycle Bin. Neither staged copy could be removed, so each stays without its Old.
+  let replace_into = |source: &Path| {
+    let mut progress = TransferProgress::silent();
+    import_paths_core(&[path_string(source)], &stuck, ConflictPolicy::Replace, &mut progress)
+      .map(|result| (result.left_out_links, result.error.is_some()))
+  };
+  let results = [replace_into(&docs), replace_into(&photos)];
+  remove_denials();
+  let staged_count = listing(&stuck).iter().filter(|item| item.starts_with(".grayspace-")).count();
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  let named = |source: &Path| Ok((vec![path_string(&source.join("Old"))], true));
+  assert_eq!(results, [named(&docs), named(&photos)]);
+  assert_eq!(staged_count, 2);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_move_across_drives_refuses_the_links_a_copy_leaves_out_and_keeps_its_source() {
+  let test_root = unique_test_root("grayspace_move_unfollowable_links");
+  let destination_dir = test_root.join("destination");
+  let folders = ["unlistable", "lost", "looping"];
+  for folder in folders.into_iter().chain(["destination", "Music", "gone"]) {
+    fs::create_dir_all(test_root.join(folder)).expect("should create folder");
+  }
+  for folder in folders {
+    fs::write(test_root.join(folder).join("notes.txt"), "notes").expect("should create file");
+  }
+  let [unlistable_link, lost_link, looping_link] = [("unlistable", "My Music"), ("lost", "Old"), ("looping", "Back")]
+    .map(|(folder, link)| test_root.join(folder).join(link));
+  let linked = create_unlistable_junction(&unlistable_link, &test_root.join("Music"))
+    && create_junction(&lost_link, &test_root.join("gone"))
+    && create_junction(&looping_link, &test_root.join("looping"));
+  fs::remove_dir(test_root.join("gone")).expect("should remove the junction's folder");
+  if !linked {
+    eprintln!("skipped: cannot create the junctions here");
+    let _ = fs::remove_dir(&unlistable_link);
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  // Leaving the link out of the copy and then removing the source would lose it.
+  let moved = folders.map(|folder| {
+    let mut progress = TransferProgress::silent();
+    move_whole(&test_root.join(folder), &destination_dir.join(folder), copy_across_devices, &mut progress)
+  });
+  // A failed check must not stop the cleanup, which an unlistable junction left behind would make fail.
+  let kept = folders.map(|folder| {
+    let source = test_root.join(folder);
+    if source.exists() { listing(&source) } else { Vec::new() }
+  });
+  let destination_items = listing(&destination_dir);
+  let _ = fs::remove_dir(&unlistable_link);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  let [unlistable, lost, looping] = moved.map(|result| result.expect_err("the move should be refused"));
+  let names_link = |error: &str, link: &Path, code: &str| {
+    error.starts_with(&format!("'{}': ", link.display())) && error.ends_with(&format!("(os error {code})"))
+  };
+  assert!(names_link(&unlistable, &unlistable_link, "5"), "{unlistable}");
+  assert!(names_link(&lost, &lost_link, "2"), "{lost}");
+  assert_eq!(
+    looping,
+    format!("Cannot copy the link '{}': it leads back to a folder that holds it.", looping_link.display())
+  );
+  assert_eq!(kept, [["My Music@", "notes.txt=notes"], ["Old@", "notes.txt=notes"], ["Back@", "notes.txt=notes"]]);
+  assert!(destination_items.is_empty(), "nothing should stay at the destination: {destination_items:?}");
 }

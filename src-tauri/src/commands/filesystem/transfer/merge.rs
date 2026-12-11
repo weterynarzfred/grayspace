@@ -1,5 +1,7 @@
 use super::replace::{replace_item, Transfer};
-use super::{copy_path_recursive, is_real_dir, leads_through, move_whole, path_error, MoveStep, TransferProgress};
+use super::{
+  cannot_follow, copy_path_recursive, is_real_dir, leads_through, move_whole, path_error, MoveStep, TransferProgress,
+};
 use serde::Serialize;
 use std::fs;
 use std::path::Path;
@@ -21,14 +23,17 @@ struct MovedItem {
 }
 
 /// Both are real folders, so Replace merges them. A link (symlink, junction) counts as a file and
-/// is replaced, so a merge never follows one and never writes outside the destination tree.
+/// is replaced, so a merge never writes through one, outside the destination tree; only a copying
+/// merge follows a link it copies from (see `merge_copy`).
 pub(super) fn is_folder_merge(source_path: &Path, destination_path: &Path) -> bool {
   is_real_dir(source_path) && is_real_dir(destination_path)
 }
 
-/// Copies the children of `source_dir` into the existing folder `destination_dir`: folders on
-/// both sides merge the same way, any other child takes the place of the item with its name (see
-/// `replace_child`). A cancel or error stops it; what was copied stays.
+/// Copies the children of `source_dir` into the existing folder `destination_dir`: a folder, or a
+/// link to one as a copy follows it, merges into a real folder of its name the same way, and any
+/// other child takes the place of the item with its name (see `replace_child`). A link the copy
+/// can't follow is left out, as inside any copied folder (see `copy_path_recursive`). A cancel or
+/// error stops it; what was copied stays.
 pub(super) fn merge_copy(
   source_dir: &Path,
   destination_dir: &Path,
@@ -37,12 +42,14 @@ pub(super) fn merge_copy(
   for entry in read_children(source_dir)? {
     progress.check_cancelled()?;
     let (source_path, destination_path) = (entry.path(), destination_dir.join(entry.file_name()));
-    if is_folder_merge(&source_path, &destination_path) {
+    if cannot_follow(&source_path, &destination_path) {
+      progress.left_out_links.push(source_path.to_string_lossy().to_string());
+    } else if source_path.is_dir() && is_real_dir(&destination_path) {
       merge_copy(&source_path, &destination_path, progress)?;
     } else if fs::symlink_metadata(&destination_path).is_ok() {
       replace_child(&source_path, &destination_path, Transfer::Copy, progress)?;
     } else {
-      copy_path_recursive(&source_path, &destination_path, progress)?;
+      copy_path_recursive(&source_path, &destination_path, true, progress)?;
     }
   }
   Ok(())

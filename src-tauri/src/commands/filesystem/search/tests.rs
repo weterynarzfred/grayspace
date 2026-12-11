@@ -200,6 +200,41 @@ fn regex_matches_the_path_relative_to_the_root_with_forward_slashes() {
   assert_eq!(unanchored, vec!["deeper", "match_c.txt"]);
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn walk_lists_a_link_to_a_folder_as_a_folder_without_going_into_it() {
+  let root = create_search_tree();
+  // Followed, a junction to the root would take the walk round it until Windows' limit on links in
+  // one path.
+  let linked = std::process::Command::new("cmd")
+    .args(["/C", "mklink", "/J"])
+    .arg(root.join("sub").join("match_loop"))
+    .arg(&root)
+    .output()
+    .is_ok_and(|output| output.status.success());
+  if !linked {
+    eprintln!("skipped: cannot create a junction here");
+    fs::remove_dir_all(&root).expect("should clean up search tree");
+    return;
+  }
+
+  let criteria = SearchCriteria::new("match", SearchOptions::default()).expect("search criteria should be valid");
+  let mut found = Vec::new();
+  walk_matching_entries(&root, &criteria, &AtomicBool::new(false), |entry| {
+    found.push((entry.name, entry.is_dir, entry.is_link));
+    true
+  });
+  fs::remove_dir_all(&root).expect("should clean up search tree");
+
+  found.sort();
+  assert_eq!(found, [
+    ("Match_dir".to_string(), true, false),
+    ("match_b.txt".to_string(), false, false),
+    ("match_c.txt".to_string(), false, false),
+    ("match_loop".to_string(), true, true),
+  ]);
+}
+
 #[test]
 fn invalid_regex_is_rejected_with_a_short_reason() {
   let Err(error) = SearchCriteria::new("match(", regex_options()) else {

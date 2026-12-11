@@ -1224,7 +1224,7 @@ describe("useFilesystemNavigation", () => {
       }
 
       if (command === "import_paths")
-        return null;
+        return { leftOutLinks: [] };
 
       if (command === "filesystem_watch_start" || command === "filesystem_watch_stop")
         return null;
@@ -2148,7 +2148,7 @@ describe("useFilesystemNavigation", () => {
   // with the conflicts as the destination holds them at the time.
   function mockTransferFolder({
     conflicts = [],
-    onImport = async () => ({}),
+    onImport = async () => ({ leftOutLinks: [] }),
     onMove = async () => ({ destination: null, merge: null }),
     onRename = async ({ path, newName }) => ({ path: path.replace(/[^\\]+$/, newName), name: newName, adjusted: false }),
     onRenameGroups = async ({ groups }) => groups.map(() => ({ status: "done" })),
@@ -2320,7 +2320,7 @@ describe("useFilesystemNavigation", () => {
       onImport: async () => {
         await copyGate.promise;
         isCopyDone = true;
-        return {};
+        return { leftOutLinks: [] };
       },
     });
     const openChoice = vi.fn(async () => "keep-both");
@@ -2386,7 +2386,7 @@ describe("useFilesystemNavigation", () => {
 
   it("takes back the pane's newest waiting operation on undo, leaves another pane's, and undoes nothing while one runs", async () => {
     const copyGate = createDeferred();
-    mockTransferFolder({ onImport: () => copyGate.promise.then(() => ({})) });
+    mockTransferFolder({ onImport: () => copyGate.promise.then(() => ({ leftOutLinks: [] })) });
     const { result } = await renderTransferNavigation();
     const otherPane = renderNavigation({ currentDrive: "C:\\", currentPath: "C:\\Users" }, { paneId: "pane-right" });
     // Something to undo, from before.

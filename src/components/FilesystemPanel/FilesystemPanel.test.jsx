@@ -107,6 +107,24 @@ function renderFilesystemPanel(props = {}) {
   );
 }
 
+// A folder link and a file link in C:\, and what the folder link leads to, over the listings of the
+// test's own mock.
+function mockLinkListings() {
+  const linkListings = {
+    "C:\\": [
+      { name: "Linked", path: "C:\\Linked", is_dir: true, is_link: true },
+      { name: "notes link.txt", path: "C:\\notes link.txt", is_dir: false, is_link: true },
+    ],
+    "C:\\Linked": [{ name: "inside.txt", path: "C:\\Linked\\inside.txt", is_dir: false, is_link: false }],
+  };
+  const baseInvoke = invoke.getMockImplementation();
+  invoke.mockImplementation(async (command, payload) => {
+    const entries = command === "list_directory_page" && linkListings[payload?.path];
+    if (entries) return { entries, hasMore: false, totalCount: entries.length };
+    return baseInvoke(command, payload);
+  });
+}
+
 function renderFilesystemPanels(primaryProps = {}, secondaryProps = {}) {
   return render(
     <PanelsDndLayer>
@@ -422,7 +440,7 @@ describe("FilesystemPanel", () => {
             is_dir: false,
           });
         });
-        return null;
+        return { leftOutLinks: [] };
       }
 
       if (command === "delete_paths") {
@@ -1237,6 +1255,41 @@ describe("FilesystemPanel", () => {
     fireEvent.doubleClick(fileButton);
 
     expect(invoke).toHaveBeenCalledWith("open_path", { path: "C:\\notes.txt" });
+  });
+
+  it("marks links, and opens a folder link in the pane under the link's own path", async () => {
+    mockLinkListings();
+    renderFilesystemPanel();
+
+    fireEvent.doubleClick(await screen.findByRole("button", { name: /C:\\/i }));
+    const folderLink = await screen.findByRole("button", { name: /Linked/i });
+    const fileLink = screen.getByRole("button", { name: /notes link\.txt/i });
+    expect(within(folderLink).getByText("Folder link")).toBeInTheDocument();
+    expect(within(fileLink).getByText("File link")).toBeInTheDocument();
+    expect([folderLink, fileLink].map((button) => button.querySelectorAll("[data-link-badge]").length)).toEqual([1, 1]);
+    for (const [id, overlayText] of [
+      ["entry:C:\\Linked", "LinkedFolder linkMove"],
+      ["entry:C:\\notes link.txt", "notes link.txtFile linkMove"],
+    ]) {
+      dndCallbacks.onDragStart?.({ active: { id } });
+      await waitFor(() => expect(screen.getByText("Move").parentElement).toHaveTextContent(overlayText));
+      dndCallbacks.onDragCancel?.();
+    }
+
+    fireEvent.doubleClick(folderLink);
+
+    expect(await screen.findByRole("button", { name: /inside\.txt/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Linked" })).toBeInTheDocument();
+    expect(invoke).not.toHaveBeenCalledWith("open_path", expect.anything());
+  });
+
+  it.each(["details", "grid", "foldable-grid"])("marks links in %s view too", async (viewType) => {
+    mockLinkListings();
+    renderFilesystemPanel({ filesystemState: { currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0, viewType } });
+
+    const folderLink = await screen.findByRole("button", { name: /Linked/i });
+    const fileLink = screen.getByRole("button", { name: /notes link\.txt/i });
+    expect([folderLink, fileLink].map((button) => button.querySelectorAll("[data-link-badge]").length)).toEqual([1, 1]);
   });
 
   it("keeps the listing on screen when a file can't be opened, and says why in a toast", async () => {

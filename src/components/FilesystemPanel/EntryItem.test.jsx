@@ -13,6 +13,18 @@ describe("EntryItem", () => {
     );
   });
 
+  it("marks a link with a badge over its icon or thumbnail", () => {
+    const { container } = render(<ul>
+      <EntryItem label="Linked" meta="Folder link" isDirectory isLink />
+      <EntryItem label="photo link.png" meta="File link" isFile isLink thumbnailSrc="asset://photo.png" />
+      <EntryItem label="Users" meta="Folder" isDirectory />
+    </ul>);
+
+    const badgeCount = (name) => screen.getByRole("button", { name }).querySelectorAll("[data-link-badge]").length;
+    expect([badgeCount(/Linked/), badgeCount(/photo link\.png/), badgeCount(/Users/)]).toEqual([1, 1, 0]);
+    expect(container.querySelector("img").nextElementSibling).toHaveAttribute("data-link-badge");
+  });
+
   it("fires click and double click handlers", () => {
     const handleClick = vi.fn();
     const handleDoubleClick = vi.fn();
