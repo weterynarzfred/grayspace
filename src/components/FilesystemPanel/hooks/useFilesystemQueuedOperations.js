@@ -52,6 +52,7 @@ export default function useFilesystemQueuedOperations({ tabId, paneKey, openChoi
       openChoice,
       pushNotification,
       errorTitle: "Import failed",
+      doneWord: "imported",
       fallbackMessage: "Failed to import dropped items.",
     }),
   }), [openChoice, paneKey, pushNotification, tabId]);

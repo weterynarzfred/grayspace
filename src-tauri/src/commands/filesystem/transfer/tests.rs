@@ -1,11 +1,14 @@
 #[cfg(target_os = "windows")]
 use super::super::naming::is_same_entry;
+#[cfg(target_os = "windows")]
+use super::replace::{replace_item, Transfer, STAGING_NAME_PREFIX};
 use super::{
-  copy_across_devices, copy_item, delete_paths_core, import_paths_core, move_item, move_whole, transfer_conflicts,
-  ConflictPolicy, TransferProgress,
+  copy_across_devices, copy_item, delete_paths_core, ends_batch, import_paths_core, move_item, move_whole, path_error,
+  transfer_conflicts, ConflictPolicy, TransferProgress,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn unique_test_root(prefix: &str) -> PathBuf {
@@ -21,14 +24,19 @@ fn move_path(source: &str, destination_dir: &str) -> Result<(), String> {
     .map(|_| ())
 }
 
-/// The copy's error, also one it stopped at part way.
+/// The copy's error, also when only its item failed.
 fn import_paths(paths: Vec<String>, destination_dir: &str) -> Result<(), String> {
   import_paths_core(&paths, Path::new(destination_dir), ConflictPolicy::Fail, &mut TransferProgress::silent())
-    .and_then(|result| result.error.map_or(Ok(()), Err))
+    .and_then(|mut result| result.errors.pop().map_or(Ok(()), Err))
 }
 
 fn delete_paths(paths: Vec<String>) -> Result<(), String> {
   delete_paths_core(paths)
+}
+
+/// What a transfer tells of an item that is gone.
+fn missing_error(path: &Path) -> String {
+  path_error(path, std::io::Error::from_raw_os_error(2))
 }
 
 #[test]
@@ -67,10 +75,7 @@ fn move_path_rejects_moving_folder_into_descendant() {
   let destination = child_dir.to_string_lossy().to_string();
   let result = move_path(&source, &destination);
 
-  assert!(result.is_err());
-  assert!(result
-    .expect_err("should return an error")
-    .contains("Cannot move a folder into itself or one of its descendants."));
+  assert_eq!(result, Err(format!("Cannot move '{source}' into a folder inside it.")));
 
   fs::remove_dir_all(&test_root).expect("should clean up temp root");
 }
@@ -113,10 +118,7 @@ fn move_path_rejects_missing_source() {
   let destination = destination_dir.to_string_lossy().to_string();
   let result = move_path(&source, &destination);
 
-  assert!(result.is_err());
-  assert!(result
-    .expect_err("should return an error")
-    .contains("does not exist."));
+  assert_eq!(result, Err(missing_error(&missing_source)));
 
   fs::remove_dir_all(&test_root).expect("should clean up temp root");
 }
@@ -394,12 +396,9 @@ fn import_paths_rejects_importing_folder_into_descendant() {
 
   let source = source_dir.to_string_lossy().to_string();
   let destination = nested_destination.to_string_lossy().to_string();
-  let result = import_paths(vec![source], &destination);
+  let result = import_paths(vec![source.clone()], &destination);
 
-  assert!(result.is_err());
-  assert!(result
-    .expect_err("should return an error")
-    .contains("Cannot copy a folder into itself or one of its descendants."));
+  assert_eq!(result, Err(format!("Cannot copy '{source}' into a folder inside it.")));
 
   fs::remove_dir_all(&test_root).expect("should clean up temp root");
 }
@@ -596,6 +595,235 @@ fn import_paths_core_counts_bytes_and_items() {
   assert!(copied_nested);
   assert_eq!(progress.bytes_total, 1024);
   assert_eq!(progress.bytes_done, 1024);
+  assert_eq!(progress.items_done, 1);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_copy_goes_on_past_the_items_that_fail_and_tells_why_each_did() {
+  use std::os::windows::fs::OpenOptionsExt;
+
+  // The fixture's notes.txt is taken at the destination.
+  let (test_root, source_dir, destination_dir) = create_conflict_fixture("grayspace_copy_goes_on");
+  let album = source_dir.join("Album");
+  fs::create_dir_all(&album).expect("should create folder");
+  for (path, contents) in [
+    (album.join("a.jpg"), "12345"),
+    (album.join("locked.jpg"), "1234567890"),
+    (album.join("z.jpg"), "123"),
+    (source_dir.join("a.txt"), "a"),
+    (source_dir.join("z.txt"), "z"),
+  ] {
+    fs::write(path, contents).expect("should create file");
+  }
+  let locked = album.join("locked.jpg");
+  let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&locked).expect("should lock the file");
+  let sources =
+    ["Album", "a.txt", "notes.txt", "missing.txt", "z.txt"].map(|name| path_string(&source_dir.join(name)));
+  let mut progress = TransferProgress::silent();
+
+  let copied = import_paths_core(&sources, &destination_dir, ConflictPolicy::Fail, &mut progress);
+  drop(lock);
+  let destination_items = [&destination_dir, &destination_dir.join("Album")].map(|folder| listing(folder));
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  let result = copied.expect("the copy should tell what it did");
+  assert_eq!(result.copied_paths, ["a.txt", "z.txt"].map(|name| path_string(&destination_dir.join(name))));
+  let [album_error, other_errors @ ..] = result.errors.as_slice() else {
+    panic!("the copy should tell its errors");
+  };
+  // Naming only locked.jpg, it read as if nothing else of Album were missing.
+  let start = format!("'{}' was not copied in full: '{}': ", album.display(), locked.display());
+  assert!(album_error.starts_with(&start), "{album_error}");
+  assert_eq!(other_errors, [taken_error("notes.txt"), missing_error(&source_dir.join("missing.txt"))]);
+  assert_eq!(destination_items, [
+    vec!["Album/", "a.txt=a", "notes.txt=old", "z.txt=z"],
+    vec!["a.jpg=12345"],
+  ]);
+  // Without the 13 bytes of Album that never came.
+  assert_eq!((progress.items_done, progress.bytes_done, progress.bytes_total), (5, 7, 7));
+}
+
+#[test]
+fn a_folder_that_meets_a_full_disk_ends_a_batch_but_a_file_or_a_locked_item_does_not() {
+  let test_root = unique_test_root("grayspace_ends_batch");
+  let (album, film) = (test_root.join("Album"), test_root.join("film.mkv"));
+  fs::create_dir_all(&album).expect("should create folder");
+  fs::write(&film, "film").expect("should create file");
+  let ends = |source: &Path, failed: &Path, code| {
+    ends_batch(source, &path_error(failed, std::io::Error::from_raw_os_error(code)))
+  };
+
+  let song = album.join("song.flac");
+  let ended = [ends(&album, &song, 112), ends(&film, &film, 112), ends(&album, &song, 32)];
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert_eq!(ended, [true, false, false]);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn folders_that_cannot_be_made_there_are_named_and_let_the_copy_go_on() {
+  let (test_root, source_dir, destination_dir) = create_conflict_fixture("grayspace_copy_no_new_folders");
+  // Album is to take the place of a file, so it is made under a staging name first; Photos is new.
+  let (album, photos) = (source_dir.join("Album"), source_dir.join("Photos"));
+  for folder in [&album, &photos] {
+    fs::create_dir_all(folder).expect("should create folder");
+  }
+  fs::write(destination_dir.join("Album"), "old").expect("should create file");
+  let icacls = |args: &[&str]| {
+    std::process::Command::new("icacls")
+      .arg(&destination_dir)
+      .args(args)
+      .output()
+      .is_ok_and(|output| output.status.success())
+  };
+  // Takes new files, but no new folders.
+  if !icacls(&["/deny", "*S-1-1-0:(AD)"]) {
+    eprintln!("skipped: cannot deny access here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  let sources = ["Album", "Photos", "notes.txt"].map(|name| path_string(&source_dir.join(name)));
+  let copied =
+    import_paths_core(&sources, &destination_dir, ConflictPolicy::Replace, &mut TransferProgress::silent());
+  icacls(&["/remove:d", "*S-1-1-0"]);
+  let destination_items = listing(&destination_dir);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  // Named by its staging name, Album would have counted as left behind and ended the copy. And
+  // nothing of either is there that could be said to lack the rest.
+  let denied = |folder: &Path| path_error(folder, std::io::Error::from_raw_os_error(5));
+  assert_eq!(copied.map(|result| result.errors), Ok(vec![denied(&album), denied(&photos)]));
+  assert_eq!(destination_items, ["Album=old", "notes.txt=new"]);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_replace_that_leaves_its_new_item_behind_ends_the_copy_and_is_told_first() {
+  let (test_root, source_dir, stuck) = create_conflict_fixture("grayspace_copy_ends_stuck");
+  fs::write(source_dir.join("z.txt"), "new").expect("should create file");
+  fs::write(stuck.join("z.txt"), "old").expect("should create file");
+  let icacls = |args: &[&str]| {
+    std::process::Command::new("icacls")
+      .arg(&stuck)
+      .args(args)
+      .output()
+      .is_ok_and(|output| output.status.success())
+  };
+  // Nothing in stuck can be deleted: neither its old items nor the staged copies made in it.
+  if !icacls(&["/deny", "*S-1-1-0:(OI)(CI)(DE,DC)"]) {
+    eprintln!("skipped: cannot deny access here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  let sources = ["missing.txt", "notes.txt", "z.txt"].map(|name| path_string(&source_dir.join(name)));
+  let copied = import_paths_core(&sources, &stuck, ConflictPolicy::Replace, &mut TransferProgress::silent());
+  icacls(&["/remove:d", "*S-1-1-0"]);
+  let staged_count = file_names(&stuck).iter().filter(|name| name.starts_with(STAGING_NAME_PREFIX)).count();
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  // z.txt would have left another one there.
+  assert_eq!(staged_count, 1);
+  let errors = copied.expect("the copy should tell what it did").errors;
+  let [stuck_error, missing_error] = errors.as_slice() else {
+    panic!("the copy should have ended at notes.txt: {errors:?}");
+  };
+  assert!(stuck_error.contains(&path_string(&stuck.join(STAGING_NAME_PREFIX))), "{stuck_error}");
+  assert!(missing_error.contains("missing.txt"), "{missing_error}");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn replace_refuses_an_item_on_a_network_drive_before_anything_is_copied_there() {
+  let (test_root, source_dir, destination_dir) = create_conflict_fixture("grayspace_replace_on_share");
+  let source_file = source_dir.join("notes.txt");
+  // The same folder through this computer's own share of the drive, which only administrators reach.
+  let local_path = path_string(&destination_dir);
+  let share_dir = PathBuf::from(format!(r"\\localhost\{}$\{}", &local_path[..1], &local_path[3..]));
+  if !share_dir.is_dir() {
+    eprintln!("skipped: cannot reach a drive through its share here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+
+  let mut progress = TransferProgress::silent();
+  let copied = copy_item(&source_file, &share_dir, ConflictPolicy::Replace, &mut progress).err();
+  let moved = move_item(&source_file, &share_dir, None, ConflictPolicy::Replace, &mut progress).err();
+  let items = [&source_dir, &destination_dir].map(|folder| listing(folder));
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  let refusal = format!(
+    "Cannot replace '{}': items on a network drive can't go to the Recycle Bin.",
+    share_dir.join("notes.txt").display()
+  );
+  assert_eq!([copied, moved], [Some(refusal.clone()), Some(refusal)]);
+  assert_eq!(progress.bytes_done, 0);
+  assert_eq!(items, [["notes.txt=new"], ["notes.txt=old"]]);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_move_across_drives_says_so_when_it_copied_an_item_it_cannot_remove() {
+  use std::os::windows::fs::OpenOptionsExt;
+
+  let (test_root, source_dir, destination_dir) = create_conflict_fixture("grayspace_move_unremovable");
+  let source_file = source_dir.join("notes.txt");
+  // Open for others to read (1), but not to delete.
+  let lock = fs::OpenOptions::new().read(true).share_mode(1).open(&source_file).expect("should open the file");
+  let mut progress = TransferProgress::silent();
+
+  let moved = [
+    move_whole(&source_file, &destination_dir.join("free.txt"), copy_across_devices, &mut progress),
+    replace_item(&source_file, &destination_dir.join("notes.txt"), Transfer::Move(copy_across_devices), &mut progress),
+  ];
+  drop(lock);
+  let items = [&source_dir, &destination_dir].map(|folder| listing(folder));
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  for result in moved {
+    let error = result.expect_err("the original should stay");
+    let start = format!("Copied, but the original could not be fully removed: '{}': ", source_file.display());
+    assert!(error.starts_with(&start), "{error}");
+  }
+  assert_eq!(items, [vec!["notes.txt=new"], vec!["free.txt=new", "notes.txt=new"]]);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_cancel_during_a_copy_stops_it_without_an_error_of_its_own() {
+  use notify::{RecursiveMode, Watcher};
+
+  let test_root = unique_test_root("grayspace_copy_cancel_during");
+  let (photos, notes, destination_dir) =
+    (test_root.join("Photos"), test_root.join("notes.txt"), test_root.join("destination"));
+  for folder in [&photos, &destination_dir] {
+    fs::create_dir_all(folder).expect("should create folder");
+  }
+  fs::write(&notes, "notes").expect("should create file");
+  // Takes no time to make, and long enough to copy for the cancel to come meanwhile.
+  fs::File::create(photos.join("film.mp4")).and_then(|film| film.set_len(1 << 30)).expect("should create file");
+  let mut progress = TransferProgress::silent();
+  // Cancels at the first thing made there, Photos. A thread polling for it could get its turn too
+  // late on a busy machine.
+  let cancelled = progress.cancelled.clone();
+  let mut canceller = notify::recommended_watcher(move |_| cancelled.store(true, Ordering::Relaxed))
+    .expect("should create the watcher");
+  canceller.watch(&destination_dir, RecursiveMode::NonRecursive).expect("should watch the folder");
+
+  let missing = test_root.join("missing.txt");
+  let sources = [&missing, &photos, &notes].map(|path| path_string(path));
+  let copied = import_paths_core(&sources, &destination_dir, ConflictPolicy::Fail, &mut progress)
+    .map(|result| (result.copied_paths, result.errors));
+  drop(canceller);
+  let destination_names = file_names(&destination_dir);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  // What failed before the cancel is still told.
+  assert_eq!(copied, Ok((vec![], vec![missing_error(&missing)])));
+  assert_eq!(destination_names, ["Photos"]);
   assert_eq!(progress.items_done, 1);
 }
 
@@ -942,14 +1170,14 @@ fn a_link_to_a_folder_goes_into_it_no_more_than_the_folder_does() {
   let sub_items = listing(&destination_dir.join("sub"));
   fs::remove_dir_all(&test_root).expect("should clean up temp root");
 
-  let into_descendant = |verb: &str| Some(format!("Cannot {verb} a folder into itself or one of its descendants."));
+  let into_itself = |verb: &str| Some(format!("Cannot {verb} '{}' into a folder inside it.", inbox.display()));
   assert_eq!(refused, [
-    Some("Cannot move a file or folder into itself.".to_string()),
-    into_descendant("move"),
-    into_descendant("move"),
-    into_descendant("move"),
-    into_descendant("copy"),
-    into_descendant("move"),
+    Some(format!("Cannot move '{}' into itself.", inbox.display())),
+    into_itself("move"),
+    into_itself("move"),
+    into_itself("move"),
+    into_itself("copy"),
+    into_itself("move"),
   ]);
   assert_eq!(source_items, ["inbox@"]);
   assert!(free_items.is_empty(), "nothing should have moved in: {free_items:?}");
@@ -1045,7 +1273,7 @@ fn a_copy_leaves_out_the_links_inside_it_that_it_cannot_follow() {
   let copy_into = |destination_dir: &Path, policy: ConflictPolicy| {
     let mut progress = TransferProgress::silent();
     let left_out = import_paths_core(&[path_string(&documents)], destination_dir, policy, &mut progress)
-      .and_then(|result| result.error.map_or(Ok(result.left_out_links), Err));
+      .and_then(|mut result| result.errors.pop().map_or(Ok(result.left_out_links), Err));
     // A folder a wrong copy didn't make lists as empty: a panic here would leave the unlistable
     // junction behind, which fs::remove_dir_all can't delete.
     let list = |dir: &Path| if dir.is_dir() { listing(dir) } else { Vec::new() };
@@ -1104,7 +1332,7 @@ fn a_copy_leaves_out_a_link_it_is_given_that_leads_nowhere_or_cannot_be_listed()
   let copy_into = |destination_dir: &Path, policy: ConflictPolicy| {
     let mut progress = TransferProgress::silent();
     let copied = import_paths_core(&sources, destination_dir, policy, &mut progress)
-      .map(|result| (result.copied_paths.len(), result.skipped_paths, result.left_out_links, result.error));
+      .map(|result| (result.copied_paths.len(), result.skipped_paths, result.left_out_links, result.errors));
     (copied, progress.items_done)
   };
   let copies = [
@@ -1123,17 +1351,19 @@ fn a_copy_leaves_out_a_link_it_is_given_that_leads_nowhere_or_cannot_be_listed()
   fs::remove_dir_all(&test_root).expect("should clean up temp root");
 
   let paths = |links: &[&Path]| links.iter().map(|link| path_string(link)).collect::<Vec<_>>();
-  let left_out = Ok((2, vec![], paths(&[&my_music, &old]), None));
+  let left_out = Ok((2, vec![], paths(&[&my_music, &old]), vec![]));
   assert_eq!(copies, [(left_out.clone(), 4), (left_out.clone(), 4), (left_out, 4)]);
   let kept = vec!["My Music/", "Old=old", "Photos/", "a.txt=a", "z.txt=z"];
   assert_eq!(destination_items, [vec!["a.txt=a", "z.txt=z"], kept.clone(), kept]);
   assert_eq!(conflicts, [paths(&[&photos]), paths(&[&my_music, &old, &photos])]);
   let refusal = |link: &Path, target: &Path, why: &str| {
-    Err(format!("Cannot copy the link '{}': it leads to '{}', which {why}.", link.display(), target.display()))
+    format!("Cannot copy the link '{}': it leads to '{}', which {why}.", link.display(), target.display())
   };
+  // It found My Music out only when it listed it, with the folder for it made.
+  let music_refusal = refusal(&my_music, &music, "can't be listed through it");
   assert_eq!(refused, [
-    refusal(&my_music, &music, "can't be listed through it"),
-    refusal(&old, &test_root.join("gone"), "can't be reached"),
+    Err(format!("'{}' was not copied in full: {music_refusal}", my_music.display())),
+    Err(refusal(&old, &test_root.join("gone"), "can't be reached")),
   ]);
 }
 
@@ -1158,19 +1388,19 @@ fn a_cancelled_copy_stops_before_a_link_it_would_leave_out() {
   // Only copy_item noticed a cancel, which a link left out never reaches. So the copy still followed
   // each such link, measuring and then copying, and each time could wait out a network drive.
   let mut progress = TransferProgress::silent();
-  progress.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+  progress.cancelled.store(true, Ordering::Relaxed);
   let sources = [path_string(&old), path_string(&notes)];
   let copied = import_paths_core(&sources, &destination_dir, ConflictPolicy::Fail, &mut progress)
-    .map(|result| (result.left_out_links, result.error));
+    .map(|result| (result.copied_paths, result.left_out_links, result.errors));
   fs::remove_dir_all(&test_root).expect("should clean up temp root");
 
-  assert_eq!(copied, Ok((vec![], Some(super::TRANSFER_CANCELLED_ERROR.to_string()))));
+  assert_eq!(copied, Ok((vec![], vec![], vec![])));
   assert_eq!((progress.items_done, progress.bytes_total), (0, 0));
 }
 
 #[cfg(target_os = "windows")]
 #[test]
-fn a_copy_stops_at_a_real_folder_it_cannot_list_and_tells_what_it_left_out_until_then() {
+fn a_copy_fails_at_a_real_folder_it_cannot_list_rather_than_leave_it_out() {
   let test_root = unique_test_root("grayspace_copy_unlistable_folder");
   let (documents, music) = (test_root.join("Documents"), test_root.join("Music"));
   let (locked, destination_dir) = (music.join("locked"), test_root.join("destination"));
@@ -1195,8 +1425,8 @@ fn a_copy_stops_at_a_real_folder_it_cannot_list_and_tells_what_it_left_out_until
     return;
   }
 
-  // What a link leads to stays where it is; a folder left out would be lost from the copy. What
-  // was copied before the error stays, and so does the word about the links left out of it.
+  // What a link leads to stays where it is; a folder left out would be lost from the copy. What was
+  // copied besides it stays, and so does the word about the links left out of that.
   let mut progress = TransferProgress::silent();
   let sources = [path_string(&documents), path_string(&music)];
   let copied = import_paths_core(&sources, &destination_dir, ConflictPolicy::Fail, &mut progress);
@@ -1205,21 +1435,22 @@ fn a_copy_stops_at_a_real_folder_it_cannot_list_and_tells_what_it_left_out_until
   let given_alone = [&locked, &missing].map(|source| {
     let mut progress = TransferProgress::silent();
     import_paths_core(&[path_string(source)], &destination_dir, ConflictPolicy::Fail, &mut progress)
-      .map(|result| (result.left_out_links, result.error.unwrap_or_default()))
+      .map(|result| (result.left_out_links, result.errors.concat()))
   });
   let conflicts = [true, false].map(|is_copy| conflict_paths(&[&locked], &taken, is_copy));
   icacls(&["/remove:d", "*S-1-1-0"]);
   fs::remove_dir_all(&test_root).expect("should clean up temp root");
 
-  let result = copied.expect("the copy should tell how far it got");
+  let result = copied.expect("the copy should tell what it did");
   assert_eq!(result.copied_paths, [path_string(&destination_dir.join("Documents"))]);
   assert_eq!(result.left_out_links, [path_string(&documents.join("Old"))]);
-  let error = result.error.expect("the copy should stop at the folder");
-  assert!(error.starts_with(&format!("'{}': ", locked.display())) && error.ends_with("(os error 5)"), "{error}");
+  let error = result.errors.concat();
+  let start = format!("'{}' was not copied in full: '{}': ", music.display(), locked.display());
+  assert!(error.starts_with(&start) && error.ends_with("(os error 5)"), "{error}");
   let [locked_alone, missing_alone] = given_alone;
-  let (left_out, error) = locked_alone.expect("the copy should tell how far it got");
+  let (left_out, error) = locked_alone.expect("the copy should tell what it did");
   assert!(left_out.is_empty() && error.ends_with("(os error 5)"), "{left_out:?}: {error}");
-  assert_eq!(missing_alone, Ok((vec![], format!("The source path '{}' does not exist.", missing.display()))));
+  assert_eq!(missing_alone, Ok((vec![], missing_error(&missing))));
   assert_eq!(conflicts, [[path_string(&locked)], [path_string(&locked)]]);
 }
 
@@ -1252,7 +1483,7 @@ fn a_copy_counts_the_bytes_a_link_brings_in_and_none_for_a_link_it_leaves_out() 
   let copy_into = |destination_dir: &Path, policy: ConflictPolicy| {
     let mut progress = TransferProgress::silent();
     let left_out = import_paths_core(&[path_string(&project)], destination_dir, policy, &mut progress)
-      .and_then(|result| result.error.map_or(Ok(result.left_out_links), Err));
+      .and_then(|mut result| result.errors.pop().map_or(Ok(result.left_out_links), Err));
     (left_out, progress.bytes_done, progress.bytes_total)
   };
   let copies = [
@@ -1301,7 +1532,7 @@ fn a_merge_counts_the_bytes_of_a_folder_it_puts_in_place_of_a_link() {
   // the copy ended at 33433%.
   let mut progress = TransferProgress::silent();
   let left_out = import_paths_core(&[path_string(&music)], &destination_dir, ConflictPolicy::Replace, &mut progress)
-    .and_then(|result| result.error.map_or(Ok(result.left_out_links), Err));
+    .and_then(|mut result| result.errors.pop().map_or(Ok(result.left_out_links), Err));
   let copied_playlists = listing(&destination_dir.join("Music").join("Playlists"));
   fs::remove_dir_all(&test_root).expect("should clean up temp root");
 
@@ -1335,7 +1566,7 @@ fn a_replace_counts_the_bytes_of_a_folder_link_it_puts_in_place_of_a_folder() {
   let mut progress = TransferProgress::silent();
   let photos = path_string(&test_root.join("Photos"));
   let left_out = import_paths_core(&[photos], &backup, ConflictPolicy::Replace, &mut progress)
-    .and_then(|result| result.error.map_or(Ok(result.left_out_links), Err));
+    .and_then(|mut result| result.errors.pop().map_or(Ok(result.left_out_links), Err));
   let copied_photos = listing(&old_photos);
   fs::remove_dir_all(&test_root).expect("should clean up temp root");
 
@@ -1384,7 +1615,7 @@ fn a_replace_that_takes_back_its_staged_copy_reports_no_links_left_out_of_it() {
     let mut progress = TransferProgress::silent();
     let sources = sources.map(|source| path_string(source));
     import_paths_core(&sources, destination_dir, ConflictPolicy::Replace, &mut progress)
-      .map(|result| (result.copied_paths.len(), result.left_out_links, result.error.is_some()))
+      .map(|result| (result.copied_paths.len(), result.left_out_links, !result.errors.is_empty()))
   };
   let failed_copy = replace_into([&kept, &docs], &test_root.join("replacing"));
   // Only that copy needs zlocked unlistable, and a failed lock below must not leave it so.
@@ -1443,7 +1674,7 @@ fn a_replace_whose_staged_copy_stays_still_names_the_links_left_out_of_it() {
   let replace_into = |source: &Path| {
     let mut progress = TransferProgress::silent();
     import_paths_core(&[path_string(source)], &stuck, ConflictPolicy::Replace, &mut progress)
-      .map(|result| (result.left_out_links, result.error.is_some()))
+      .map(|result| (result.left_out_links, !result.errors.is_empty()))
   };
   let results = [replace_into(&docs), replace_into(&photos)];
   remove_denials();

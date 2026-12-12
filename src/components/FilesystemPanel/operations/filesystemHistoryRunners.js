@@ -40,7 +40,8 @@ export async function runUndo(operation, pushNotification) {
     // Back under its own name, which Keep both may have changed.
     targetName: getPathName(item.sourcePath),
   }));
-  const { movedItems, changedFolders, error } = await runMovePairs(operation, undoPairs, {
+  const { movedItems, changedFolders, errors: [error] } = await runMovePairs(operation, undoPairs, {
+    stopAtError: true,
     // A merge removed the source folders it emptied; the items go back into them.
     recreateFolders: entry.removedFolders,
   });
@@ -90,7 +91,8 @@ export async function runRedo(operation, pushNotification) {
     destinationDir: getParentDirectoryPath(item.destinationPath),
     targetName: getPathName(item.destinationPath),
   }));
-  const { movedItems, changedFolders, error } = await runMovePairs(operation, redoPairs, {
+  const { movedItems, changedFolders, errors: [error] } = await runMovePairs(operation, redoPairs, {
+    stopAtError: true,
     // As the merge did, leaves no emptied source folders behind.
     removeEmptyFolders: entry.removedFolders,
   });

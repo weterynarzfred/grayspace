@@ -30,6 +30,10 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
+// What import_paths answers when no item failed, also when a cancel stopped it. Nothing here reads
+// the paths it copied.
+const NOTHING_FAILED = { copiedPaths: [], skippedPaths: [], leftOutLinks: [], errors: [] };
+
 function createDeferred() {
   let resolve;
   let reject;
@@ -693,6 +697,7 @@ describe("useFilesystemNavigation", () => {
           movedItems: [{ sourcePath: "C:\\Users\\Photos\\new.jpg", destinationPath: "C:\\Archive\\Photos\\new.jpg" }],
           removedFolders: [],
         },
+        error: "The transfer was cancelled.",
       };
     });
     ({ result } = renderNavigation(
@@ -773,7 +778,7 @@ describe("useFilesystemNavigation", () => {
 
     expect(moved).toBe("failed");
     expect(pushNotification).toHaveBeenCalledWith(expect.objectContaining({
-      title: "Move failed",
+      title: "1 of 2 items not moved",
       message: lockedError("C:\\Users\\notes.txt"),
     }));
     expect(undone).toBe("done");
@@ -832,7 +837,7 @@ describe("useFilesystemNavigation", () => {
     expect(hasFilesystemOperations(tabId)).toBe(false);
   });
 
-  it("keeps an undo entry for what a merge moved before it failed, and moves nothing after it", async () => {
+  it("keeps an undo entry for what a merge moved before it failed and for the items moved after it", async () => {
     mockFolderMerge(() => ({
       destination: "C:\\Archive\\Photos",
       merge: {
@@ -854,11 +859,13 @@ describe("useFilesystemNavigation", () => {
 
     expect(moved).toBe("failed");
     expect(pushNotification).toHaveBeenCalledWith(expect.objectContaining({
-      title: "Move failed",
+      title: "1 of 2 items not moved",
       message: lockedError("C:\\Users\\Photos\\b.jpg"),
     }));
     expect(getMoveHistoryCalls()).toEqual([
       "move C:\\Users\\Photos -> C:\\Archive (replace)",
+      "move C:\\Users\\notes.txt -> C:\\Archive (replace)",
+      "move C:\\Archive\\notes.txt -> C:\\Users (fail)",
       "move C:\\Archive\\Photos\\a.jpg -> C:\\Users\\Photos (fail)",
     ]);
   });
@@ -1082,7 +1089,7 @@ describe("useFilesystemNavigation", () => {
       }
 
       if (command === "move_path") {
-        throw new Error("An item named 'todo.txt' already exists in the destination folder.");
+        throw "An item named 'todo.txt' already exists in the destination folder.";
       }
 
       if (command === "filesystem_watch_start" || command === "filesystem_watch_stop") return null;
@@ -1269,7 +1276,7 @@ describe("useFilesystemNavigation", () => {
       }
 
       if (command === "import_paths")
-        return { leftOutLinks: [] };
+        return NOTHING_FAILED;
 
       if (command === "filesystem_watch_start" || command === "filesystem_watch_stop")
         return null;
@@ -1338,7 +1345,7 @@ describe("useFilesystemNavigation", () => {
       }
 
       if (command === "import_paths") {
-        throw new Error("An item named 'todo.txt' already exists in the destination folder.");
+        return { ...NOTHING_FAILED, errors: ["An item named 'todo.txt' already exists in the destination folder."] };
       }
 
       if (command === "filesystem_watch_start" || command === "filesystem_watch_stop") return null;
@@ -1389,7 +1396,7 @@ describe("useFilesystemNavigation", () => {
       }
 
       if (command === "import_paths") {
-        throw new Error("Access is denied. (os error 5)");
+        return { ...NOTHING_FAILED, errors: ["'D:\\Downloads\\clip.mp4': Access is denied. (os error 5)"] };
       }
 
       if (command === "filesystem_watch_start" || command === "filesystem_watch_stop") return null;
@@ -2193,7 +2200,7 @@ describe("useFilesystemNavigation", () => {
   // with the conflicts as the destination holds them at the time.
   function mockTransferFolder({
     conflicts = [],
-    onImport = async () => ({ leftOutLinks: [] }),
+    onImport = async () => NOTHING_FAILED,
     onMove = async () => ({ destination: null, merge: null }),
     onRename = async ({ path, newName }) => ({ path: path.replace(/[^\\]+$/, newName), name: newName, adjusted: false }),
     onRenameGroups = async ({ groups }) => groups.map(() => ({ status: "done" })),
@@ -2324,12 +2331,8 @@ describe("useFilesystemNavigation", () => {
 
   it("reports copy progress to the tab's queue and treats a cancelled copy as no error", async () => {
     const pushNotification = vi.fn();
-    let rejectImport;
-    mockTransferFolder({
-      onImport: () => new Promise((_resolve, reject) => {
-        rejectImport = reject;
-      }),
-    });
+    const copyGate = createDeferred();
+    mockTransferFolder({ onImport: () => copyGate.promise });
     const { result } = await renderTransferNavigation({ pushNotification });
 
     let copyPromise;
@@ -2345,13 +2348,38 @@ describe("useFilesystemNavigation", () => {
     expect(invoke).toHaveBeenCalledWith("filesystem_transfer_cancel", { jobId });
     let outcome;
     await act(async () => {
-      rejectImport(new Error("The transfer was cancelled."));
+      copyGate.resolve(NOTHING_FAILED);
       outcome = await copyPromise;
     });
 
     expect(outcome).toBe("cancelled");
     expect(hasFilesystemOperations(tabId)).toBe(false);
     expect(pushNotification).not.toHaveBeenCalled();
+  });
+
+  it("counts the items dropped from Explorer that an import could not copy", async () => {
+    const error = lockedError("D:\\Downloads\\clip.mp4");
+    const pushNotification = vi.fn();
+    mockTransferFolder({
+      onImport: async () => ({ ...NOTHING_FAILED, copiedPaths: ["C:\\Users\\song.mp3"], errors: [error] }),
+    });
+    const { result } = await renderTransferNavigation({ pushNotification });
+
+    let outcome;
+    await act(async () => {
+      outcome = await result.current.importExternalPaths(
+        ["D:\\Downloads\\clip.mp4", "D:\\Downloads\\song.mp3"],
+        "C:\\Users",
+      );
+    });
+
+    expect(outcome).toBe("failed");
+    expect(pushNotification).toHaveBeenCalledExactlyOnceWith({
+      title: "1 of 2 items not imported",
+      message: error,
+      tone: "error",
+      takeFocus: false,
+    });
   });
 
   it("queues a move behind a running copy and checks its conflicts only when it starts, against the folder as the copy left it", async () => {
@@ -2365,7 +2393,7 @@ describe("useFilesystemNavigation", () => {
       onImport: async () => {
         await copyGate.promise;
         isCopyDone = true;
-        return { leftOutLinks: [] };
+        return NOTHING_FAILED;
       },
     });
     const openChoice = vi.fn(async () => "keep-both");
@@ -2431,7 +2459,7 @@ describe("useFilesystemNavigation", () => {
 
   it("takes back the pane's newest waiting operation on undo, leaves another pane's, and undoes nothing while one runs", async () => {
     const copyGate = createDeferred();
-    mockTransferFolder({ onImport: () => copyGate.promise.then(() => ({ leftOutLinks: [] })) });
+    mockTransferFolder({ onImport: () => copyGate.promise.then(() => NOTHING_FAILED) });
     const { result } = await renderTransferNavigation();
     const otherPane = renderNavigation({ currentDrive: "C:\\", currentPath: "C:\\Users" }, { paneId: "pane-right" });
     // Something to undo, from before.
@@ -2674,12 +2702,8 @@ describe("useFilesystemNavigation", () => {
 
   // What was copied or deleted by then stays so.
   it("lists the folder on screen again after a copy into it was cancelled part way", async () => {
-    let rejectImport;
-    mockTransferFolder({
-      onImport: () => new Promise((_resolve, reject) => {
-        rejectImport = reject;
-      }),
-    });
+    const copyGate = createDeferred();
+    mockTransferFolder({ onImport: () => copyGate.promise });
     const { result } = await renderTransferNavigation();
     let copyPromise;
     act(() => {
@@ -2693,7 +2717,7 @@ describe("useFilesystemNavigation", () => {
     act(() => cancelRunningOperation());
     let outcome;
     await act(async () => {
-      rejectImport(new Error("The transfer was cancelled."));
+      copyGate.resolve(NOTHING_FAILED);
       outcome = await copyPromise;
     });
 

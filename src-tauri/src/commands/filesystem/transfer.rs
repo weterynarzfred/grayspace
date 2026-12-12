@@ -1,6 +1,6 @@
 use super::naming::{is_same_entry, is_within_entry, path_conflicts_with_existing, resolve_non_conflicting_create_name};
 use merge::{is_folder_merge, merge_copy, merge_move, MergeRecord};
-use replace::{free_staging_path, replace_item, Transfer};
+use replace::{free_staging_path, replace_item, Transfer, STAGING_NAME_PREFIX};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -21,6 +21,7 @@ pub use rename_groups::rename_groups;
 
 const FILESYSTEM_TRANSFER_PROGRESS_EVENT: &str = "filesystem-transfer-progress";
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
+/// The frontend tells it from a failure by these words (`CANCELLED_ERROR`).
 pub(super) const TRANSFER_CANCELLED_ERROR: &str = "The transfer was cancelled.";
 
 #[cfg(target_os = "windows")]
@@ -64,8 +65,9 @@ pub struct ImportPathsResult {
   /// Links the copy could not follow and left out: ones inside the copied folders (see
   /// `cannot_follow`), and dead ends it was given (see `dead_end`).
   left_out_links: Vec<String>,
-  /// Why the copy stopped part way; what it copied, skipped and left out until then is above.
-  error: Option<String>,
+  /// Why each item that failed did. The copy goes on past them, except past an error that
+  /// `ends_batch`, which comes first here. A cancel, which stops it as well, is no error.
+  errors: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -348,7 +350,8 @@ pub(super) fn copy_path_recursive(
     return Err(link_error(source_path, is_copy, "it leads back to a folder that holds it."));
   }
 
-  fs::create_dir(destination_path).map_err(|error| path_error(destination_path, error))?;
+  // Names the source, as for a file: the destination may be a staging name (see `ends_batch`).
+  fs::create_dir(destination_path).map_err(|error| path_error(source_path, error))?;
   let read_dir = fs::read_dir(source_path)
     .map_err(|error| dead_end_error(source_path, is_copy).unwrap_or_else(|| path_error(source_path, error)))?;
   for entry in read_dir {
@@ -448,10 +451,9 @@ fn loops_back(path: &Path) -> bool {
 /// Telling such a path from another way there would take resolving it link by link, drive mappings
 /// included.
 fn validate_transfer(source_path: &Path, destination_dir_path: &Path, verb: &str) -> Result<(), String> {
-  // symlink_metadata, unlike exists(), finds a link that leads nowhere.
-  if fs::symlink_metadata(source_path).is_err() {
-    return Err(format!("The source path '{}' does not exist.", source_path.to_string_lossy()));
-  }
+  // symlink_metadata, unlike exists(), finds a link that leads nowhere. Its error tells a network
+  // drive that went off from an item that is gone.
+  fs::symlink_metadata(source_path).map_err(|error| path_error(source_path, error))?;
   if !destination_dir_path.is_dir() {
     return Err("The destination must be an existing folder.".to_string());
   }
@@ -460,13 +462,14 @@ fn validate_transfer(source_path: &Path, destination_dir_path: &Path, verb: &str
     return Ok(());
   }
 
-  let source_canonical = fs::canonicalize(source_path).map_err(|error| error.to_string())?;
-  let destination_canonical = fs::canonicalize(destination_dir_path).map_err(|error| error.to_string())?;
+  let source_canonical = fs::canonicalize(source_path).map_err(|error| path_error(source_path, error))?;
+  let destination_canonical =
+    fs::canonicalize(destination_dir_path).map_err(|error| path_error(destination_dir_path, error))?;
   if source_canonical == destination_canonical {
-    return Err(format!("Cannot {verb} a file or folder into itself."));
+    return Err(format!("Cannot {verb} '{}' into itself.", source_path.display()));
   }
   if destination_canonical.starts_with(&source_canonical) {
-    return Err(format!("Cannot {verb} a folder into itself or one of its descendants."));
+    return Err(format!("Cannot {verb} '{}' into a folder inside it.", source_path.display()));
   }
   Ok(())
 }
@@ -501,7 +504,7 @@ fn resolve_destination(
   let name = target_name
     .map(OsStr::new)
     .or_else(|| source_path.file_name())
-    .ok_or_else(|| "Cannot determine the item name for this path.".to_string())?;
+    .ok_or_else(|| format!("Cannot determine the item name for '{}'.", source_path.display()))?;
   let destination_path = destination_dir_path.join(name);
   // symlink_metadata, unlike exists(), finds a link that leads nowhere, which a move would replace
   // and a copy write through.
@@ -582,8 +585,8 @@ fn reaches_source(source_path: &Path, destination_path: &Path, merges: bool) -> 
 
 /// Renames when possible; across drives it copies with progress (see `copy_across_devices`). The
 /// item keeps its name unless `target_name` gives another: undo and redo put an item that Keep
-/// both renamed back under the name it had. A merge that stops part way still returns what it
-/// moved, so that much can be undone, and after an error (not a cancel) the error too.
+/// both renamed back under the name it had. A merge that an error or a cancel stops part way still
+/// returns what it moved, so that much can be undone, and why it stopped.
 pub(super) fn move_item(
   source_path: &Path,
   destination_dir_path: &Path,
@@ -605,8 +608,7 @@ pub(super) fn move_item(
     }
     Destination::Merge(destination_path) => {
       let mut record = MergeRecord::default();
-      let merged = merge_move(source_path, &destination_path, rename_or_copy, progress, &mut record);
-      let error = merged.err().filter(|_| !progress.is_cancelled());
+      let error = merge_move(source_path, &destination_path, rename_or_copy, progress, &mut record).err();
       (destination_path, Some(record), error)
     }
   };
@@ -673,9 +675,24 @@ fn move_whole(
   progress: &mut TransferProgress,
 ) -> Result<(), String> {
   if move_step(source_path, destination_path, progress)? {
-    remove_path(source_path)?;
+    remove_copied_source(source_path)?;
   }
   Ok(())
+}
+
+/// Removes the source of a move across drives, whose copy is in place by now.
+fn remove_copied_source(source_path: &Path) -> Result<(), String> {
+  remove_path(source_path).map_err(|error| format!("Copied, but the original could not be fully removed: {error}"))
+}
+
+/// A copy that fails inside a folder keeps what it copied until then, and its error names only what
+/// it stopped at, as if nothing else were missing.
+fn cut_short_error(source_path: &Path, destination_path: &Path, error: String) -> String {
+  if destination_path.is_dir() {
+    format!("'{}' was not copied in full: {error}", source_path.display())
+  } else {
+    error
+  }
 }
 
 pub(super) fn copy_item(
@@ -688,7 +705,8 @@ pub(super) fn copy_item(
   let destination_path = match resolve_destination(source_path, destination_dir_path, None, policy, true)? {
     Destination::AlreadyThere => return Ok(None),
     Destination::Free(destination_path) => {
-      copy_path_recursive(source_path, &destination_path, true, progress)?;
+      copy_path_recursive(source_path, &destination_path, true, progress)
+        .map_err(|error| cut_short_error(source_path, &destination_path, error))?;
       destination_path
     }
     Destination::Replace(destination_path) => {
@@ -696,7 +714,8 @@ pub(super) fn copy_item(
       destination_path
     }
     Destination::Merge(destination_path) => {
-      merge_copy(source_path, &destination_path, progress)?;
+      merge_copy(source_path, &destination_path, progress)
+        .map_err(|error| cut_short_error(source_path, &destination_path, error))?;
       destination_path
     }
   };
@@ -789,6 +808,15 @@ pub async fn import_paths(
   result
 }
 
+/// Whether an item's error ends its whole batch: after a Replace that could not finish, another new
+/// item could stay under a staging name, and after a folder that met a full disk (112), each folder
+/// would be copied part way too. A file that doesn't fit leaves nothing, and others may fit: FAT32
+/// gives the same error for any file of 4 GB or more. The frontend ends a batch of moves by the same
+/// rule (`endsBatch`).
+fn ends_batch(source_path: &Path, error: &str) -> bool {
+  error.contains(STAGING_NAME_PREFIX) || (source_path.is_dir() && error.ends_with("(os error 112)"))
+}
+
 pub(super) fn import_paths_core(
   paths: &[String],
   destination_dir_path: &Path,
@@ -803,21 +831,21 @@ pub(super) fn import_paths_core(
   }
   // Every item given is looked at here and again below, and a look can wait out a network drive, so a
   // cancel stops both.
-  progress.bytes_total = paths
+  let item_bytes: Vec<u64> = paths
     .iter()
-    .take_while(|_| !progress.is_cancelled())
-    .map(|path| measure_copy(Path::new(path), destination_dir_path, policy))
-    .sum();
+    .map(|path| if progress.is_cancelled() { 0 } else { measure_copy(Path::new(path), destination_dir_path, policy) })
+    .collect();
+  progress.bytes_total = item_bytes.iter().sum();
   progress.emit(true);
 
   let mut result = ImportPathsResult::default();
-  for source in paths {
+  for (source, bytes) in paths.iter().zip(item_bytes) {
     // Not left to copy_item, which a dead end never reaches.
-    if let Err(error) = progress.check_cancelled() {
-      result.error = Some(error);
+    if progress.is_cancelled() {
       break;
     }
     let source_path = Path::new(source);
+    let bytes_before = progress.bytes_done;
     // Left out as one inside a copied folder is, and before anything happens at the destination,
     // where Replace would send the item of its name to the Recycle Bin with nothing in its place.
     if dead_end(source_path).is_some() {
@@ -826,9 +854,16 @@ pub(super) fn import_paths_core(
       match copy_item(source_path, destination_dir_path, policy, progress) {
         Ok(Some(destination_path)) => result.copied_paths.push(destination_path.to_string_lossy().to_string()),
         Ok(None) => result.skipped_paths.push(source.clone()),
-        Err(error) => {
-          result.error = Some(error);
+        // The cancel's own error: alone for a file, at the end of a `cut_short_error` for a folder.
+        Err(error) if error.ends_with(TRANSFER_CANCELLED_ERROR) => break,
+        Err(error) if ends_batch(source_path, &error) => {
+          result.errors.insert(0, error);
           break;
+        }
+        Err(error) => {
+          result.errors.push(error);
+          // What it didn't copy is no longer to come, or the items after it would end short of 100%.
+          progress.bytes_total -= bytes.saturating_sub(progress.bytes_done - bytes_before);
         }
       }
     }

@@ -488,7 +488,8 @@ fn move_item_reports_what_a_cancelled_merge_moved() {
   let destination_tree = tree(&destination_dir);
   fs::remove_dir_all(&test_root).expect("should clean up temp root");
 
-  assert_eq!(moved.error, None, "a cancel is not an error");
+  // Without it the folder would count as moved, though what was left of it is still there.
+  assert_eq!(moved.error.as_deref(), Some(TRANSFER_CANCELLED_ERROR));
   let record = moved.merge.expect("the move should report its merge");
   assert!(record.moved_items.is_empty());
   assert!(record.removed_folders.is_empty());
@@ -672,11 +673,14 @@ fn copy_merge_follows_a_junction_into_the_folder_an_earlier_copy_made_of_it() {
   ]);
 }
 
-/// The error a copy or move with Replace stops with, if any; a move that merges reports it in its result.
+/// The error a merging copy or move stops with, if any: a move reports it in its result, a copy says
+/// first that the folder was not copied in full.
 #[cfg(target_os = "windows")]
 fn transfer_replacing_error(source_path: &Path, destination_dir: &Path, is_copy: bool) -> Option<String> {
   if is_copy {
-    copy_replacing_or_error(source_path, destination_dir).err()
+    let error = copy_replacing_or_error(source_path, destination_dir).err()?;
+    let start = format!("'{}' was not copied in full: ", source_path.display());
+    Some(error.strip_prefix(&start).expect("the error should name the folder").to_string())
   } else {
     move_replacing(source_path, destination_dir).error
   }

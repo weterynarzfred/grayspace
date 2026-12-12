@@ -1,7 +1,11 @@
-use super::{copy_to_free_path, path_error, remove_path, MoveStep, TransferProgress};
+use super::{copy_to_free_path, path_error, remove_copied_source, remove_path, MoveStep, TransferProgress};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Staged items have names with this prefix. An error holds it only when one was left behind, which
+/// `ends_batch` looks for.
+pub(super) const STAGING_NAME_PREFIX: &str = ".grayspace-";
 
 /// Copies, or moves with a `MoveStep` (`rename_or_copy` outside tests).
 #[derive(Clone, Copy)]
@@ -18,13 +22,21 @@ pub(super) enum Transfer {
 /// staging: a renamed item goes back to the source, a copy is removed. If the last rename fails,
 /// the old item is already in the Recycle Bin and the new one stays under the staging name; the
 /// source of a move across drives stays as well. When the staged item stays after the Recycle Bin
-/// step or the last rename fails, also when undoing the staging fails, the error names it.
+/// step or the last rename fails, also when undoing the staging fails, the error names it. On a
+/// network drive it refuses before anything is staged.
 pub(super) fn replace_item(
   source_path: &Path,
   destination_path: &Path,
   transfer: Transfer,
   progress: &mut TransferProgress,
 ) -> Result<(), String> {
+  // Checked first, as the old item is refused there only once the whole new one is copied.
+  if is_on_network_drive(destination_path) {
+    return Err(format!(
+      "Cannot replace '{}': items on a network drive can't go to the Recycle Bin.",
+      destination_path.display()
+    ));
+  }
   let staged_path = free_staging_path(destination_path);
   let left_out_before = progress.left_out_links.len();
   let staged_is_copy = match transfer {
@@ -59,9 +71,18 @@ pub(super) fn replace_item(
     )
   })?;
   if staged_is_copy && matches!(transfer, Transfer::Move(_)) {
-    remove_path(source_path)?;
+    remove_copied_source(source_path)?;
   }
   Ok(())
+}
+
+/// Also through a mapped drive, whose canonical path is the one on the share.
+fn is_on_network_drive(path: &Path) -> bool {
+  let folder = path.parent().and_then(|folder| fs::canonicalize(folder).ok()).unwrap_or_default();
+  matches!(
+    folder.components().next(),
+    Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimUNC(..))
+  )
 }
 
 // Shared by every transfer in the app (it runs as a single instance), so two replaces staging in
@@ -74,7 +95,7 @@ static NEXT_STAGING_NUMBER: AtomicUsize = AtomicUsize::new(1);
 pub(super) fn free_staging_path(path: &Path) -> PathBuf {
   loop {
     let number = NEXT_STAGING_NUMBER.fetch_add(1, Ordering::Relaxed);
-    let candidate = path.with_file_name(format!(".grayspace-{number}"));
+    let candidate = path.with_file_name(format!("{STAGING_NAME_PREFIX}{number}"));
     if fs::symlink_metadata(&candidate).is_err() {
       return candidate;
     }

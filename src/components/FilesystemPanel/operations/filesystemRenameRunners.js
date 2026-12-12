@@ -16,10 +16,8 @@ import {
   onFilesystemOperationFinished,
   setOperationProgress,
 } from "./filesystemOperationQueue";
-import { getOperationOutcome } from "./filesystemOperationRunners";
+import { getOperationOutcome, listErrors } from "./filesystemOperationRunners";
 import { planRenameGroups } from "./renamePlan";
-
-const MAX_LISTED_RENAME_ERRORS = 3;
 
 // Runs groups of rename steps ({ path, newName }) through rename_groups: each group inside one
 // folder, all or nothing. `replay` is set for undo and redo, which give back names the items had:
@@ -104,14 +102,10 @@ async function offerRetry(operation, { failures, notRenamedCount, renameCount, o
   const retryFailures = failures.filter((failure) => failure.canRetry);
   const retryRenames = retryFailures.flatMap((failure) => failure.renames);
   // Retry's reasons come first, so "and N more" hides one of them only when they don't all fit.
-  // A failed call gives every group the same error.
   const orderedFailures = [...retryFailures, ...failures.filter((failure) => !failure.canRetry)];
-  const errors = [...new Set(orderedFailures.map((failure) => failure.error))];
-  const listedErrors = errors.slice(0, MAX_LISTED_RENAME_ERRORS);
-  const unlistedCount = errors.length - listedErrors.length;
   const notice = {
     title: `${notRenamedCount} of ${renameCount} ${renameCount === 1 ? "item" : "items"} not renamed`,
-    message: `${listedErrors.join(" · ")}${unlistedCount > 0 ? ` · and ${unlistedCount} more` : ""}`,
+    message: listErrors(orderedFailures.map((failure) => failure.error)),
     tone: "error",
     takeFocus: false,
   };

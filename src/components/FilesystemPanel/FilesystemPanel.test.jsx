@@ -432,15 +432,13 @@ describe("FilesystemPanel", () => {
         if (!destinationEntries)
           throw new Error(`Unhandled import destination path: ${destinationDir}`);
 
-        importPaths.forEach((sourcePath) => {
-          const sourceName = path.win32.basename(sourcePath);
-          destinationEntries.push({
-            name: sourceName,
-            path: path.win32.join(destinationDir, sourceName),
-            is_dir: false,
-          });
+        const copiedPaths = importPaths.map((sourcePath) => {
+          const name = path.win32.basename(sourcePath);
+          const copiedPath = path.win32.join(destinationDir, name);
+          destinationEntries.push({ name, path: copiedPath, is_dir: false });
+          return copiedPath;
         });
-        return { leftOutLinks: [] };
+        return { copiedPaths, skippedPaths: [], leftOutLinks: [], errors: [] };
       }
 
       if (command === "delete_paths") {
@@ -6510,10 +6508,10 @@ describe("FilesystemPanel", () => {
       const copyGate = Promise.withResolvers();
       const baseInvoke = invoke.getMockImplementation();
       invoke.mockImplementation(async (command, payload) => {
-        if (command === "import_paths") await copyGate.promise;
-        // The backend stops the copy, whose call then fails.
+        if (command === "import_paths") return copyGate.promise;
+        // The backend stops the copy, whose call then tells what it copied by then.
         if (command === "filesystem_transfer_cancel") {
-          copyGate.reject("The transfer was cancelled.");
+          copyGate.resolve({ copiedPaths: [], skippedPaths: [], leftOutLinks: [], errors: [] });
           return null;
         }
         return baseInvoke(command, payload);

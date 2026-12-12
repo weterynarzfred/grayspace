@@ -28,6 +28,9 @@ const PANE_KEY = getPaneHistoryKey(TAB_ID, "tab-1-left");
 const lockedError = (path) => (
   `'${path}': The process cannot access the file because it is being used by another process. (os error 32)`
 );
+const fullDiskError = (path) => `'${path}': There is not enough space on the disk. (os error 112)`;
+const STAGED_ITEM_ERROR = "'D:\\Archive\\Music' went to the Recycle Bin, but 'D:\\Archive\\.grayspace-12'"
+  + " could not be renamed to take its place: Access is denied. (os error 5)";
 
 // Answers backend calls by command; any other command fails the call.
 function mockBackend(handlers) {
@@ -108,7 +111,7 @@ describe("filesystemOperationRunners", () => {
       }]);
     });
 
-    it("reports progress per item, starting the bytes over for each", async () => {
+    it("reports progress per item, also past one that fails, starting the bytes over for each", async () => {
       const progressSeen = [];
       mockBackend({
         filesystem_transfer_conflicts: () => [],
@@ -117,21 +120,20 @@ describe("filesystemOperationRunners", () => {
           // A cross-drive move reports the bytes of its item.
           emitProgress({ jobId: payload.jobId, bytesDone: 50, bytesTotal: 100, itemsDone: 0, itemsTotal: 1 });
           progressSeen.push(getTabOperations(TAB_ID).running.progress);
+          if (payload.source === "C:\\Users\\b.txt") throw lockedError(payload.source);
           return movePlainly(payload);
         },
       });
 
       await runAsOperation((record) => runMove(record, {
-        sourcePaths: ["C:\\Users\\a.txt", "C:\\Users\\b.txt"],
+        sourcePaths: ["C:\\Users\\a.txt", "C:\\Users\\b.txt", "C:\\Users\\c.txt"],
         destinationDir: "D:\\Archive",
       }));
 
-      expect(progressSeen).toEqual([
-        { kind: "move", itemsDone: 0, itemsTotal: 2, bytesDone: 0, bytesTotal: 0 },
-        { kind: "move", itemsDone: 0, itemsTotal: 2, bytesDone: 50, bytesTotal: 100 },
-        { kind: "move", itemsDone: 1, itemsTotal: 2, bytesDone: 0, bytesTotal: 0 },
-        { kind: "move", itemsDone: 1, itemsTotal: 2, bytesDone: 50, bytesTotal: 100 },
-      ]);
+      expect(progressSeen).toEqual([0, 1, 2].flatMap((itemsDone) => [
+        { kind: "move", itemsDone, itemsTotal: 3, bytesDone: 0, bytesTotal: 0 },
+        { kind: "move", itemsDone, itemsTotal: 3, bytesDone: 50, bytesTotal: 100 },
+      ]));
     });
 
     it("moves nothing and records nothing when the conflict question is cancelled", async () => {
@@ -181,11 +183,14 @@ describe("filesystemOperationRunners", () => {
       expect(moveCalls()).toEqual(["C:\\Users\\a.txt -> C:\\Archive (keep-both)"]);
     });
 
-    it("keeps what moved before an error for undo and shows a Move failed toast that leaves focus alone", async () => {
+    it.each([
+      ["an item that fails", lockedError],
+      ["a file that does not fit on the disk", fullDiskError],
+    ])("goes on past %s, keeps what moved for undo, and tells why at the end in a toast that leaves focus alone", async (_item, itemError) => {
       mockBackend({
         filesystem_transfer_conflicts: () => [],
         move_path: (payload) => {
-          if (payload.source === "C:\\Users\\b.txt") throw lockedError(payload.source);
+          if (payload.source === "C:\\Users\\b.txt") throw itemError(payload.source);
           return movePlainly(payload);
         },
       });
@@ -201,17 +206,122 @@ describe("filesystemOperationRunners", () => {
       expect(moveCalls()).toEqual([
         "C:\\Users\\a.txt -> C:\\Archive (fail)",
         "C:\\Users\\b.txt -> C:\\Archive (fail)",
+        "C:\\Users\\c.txt -> C:\\Archive (fail)",
       ]);
-      expect(operation.removedPaths).toEqual(["C:\\Users\\a.txt"]);
+      expect(operation.removedPaths).toEqual(["C:\\Users\\a.txt", "C:\\Users\\c.txt"]);
       expect(getPaneHistory(PANE_KEY).undo[0].items).toEqual([
         { sourcePath: "C:\\Users\\a.txt", destinationPath: "C:\\Archive\\a.txt" },
+        { sourcePath: "C:\\Users\\c.txt", destinationPath: "C:\\Archive\\c.txt" },
       ]);
-      expect(pushNotification).toHaveBeenCalledWith({
-        title: "Move failed",
-        message: lockedError("C:\\Users\\b.txt"),
+      expect(pushNotification).toHaveBeenCalledExactlyOnceWith({
+        title: "1 of 3 items not moved",
+        message: itemError("C:\\Users\\b.txt"),
         tone: "error",
         takeFocus: false,
       });
+    });
+
+    it("goes on past a folder merge that fails part way, whose folder stays where it was", async () => {
+      mockBackend({
+        filesystem_transfer_conflicts: () => [{ path: "C:\\Users\\Photos", mergesFolders: true }],
+        move_path: (payload) => (payload.source === "C:\\Users\\Photos"
+          ? {
+            destination: "C:\\Archive\\Photos",
+            merge: {
+              movedItems: [{ sourcePath: "C:\\Users\\Photos\\a.jpg", destinationPath: "C:\\Archive\\Photos\\a.jpg" }],
+              removedFolders: [],
+            },
+            error: lockedError("C:\\Users\\Photos\\b.jpg"),
+          }
+          : movePlainly(payload)),
+      });
+      const pushNotification = vi.fn();
+
+      const { outcome, operation } = await runAsOperation((record) => runMove(record, {
+        sourcePaths: ["C:\\Users\\Photos", "C:\\Users\\notes.txt"],
+        destinationDir: "C:\\Archive",
+        openChoice: async () => "replace",
+        pushNotification,
+      }));
+
+      expect(outcome).toBe("failed");
+      // Photos still holds b.jpg, so it stays selected.
+      expect(operation.removedPaths).toEqual(["C:\\Users\\notes.txt"]);
+      expect(operation.changedFolders).toEqual(["C:\\Users", "C:\\Archive"]);
+      expect(getPaneHistory(PANE_KEY).undo[0].items).toEqual([
+        { sourcePath: "C:\\Users\\Photos\\a.jpg", destinationPath: "C:\\Archive\\Photos\\a.jpg" },
+        { sourcePath: "C:\\Users\\notes.txt", destinationPath: "C:\\Archive\\notes.txt" },
+      ]);
+      expect(pushNotification).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        title: "1 of 2 items not moved",
+        message: lockedError("C:\\Users\\Photos\\b.jpg"),
+      }));
+    });
+
+    it.each([
+      ["a folder does not fit on the disk", fullDiskError("C:\\Users\\Music\\2.flac")],
+      ["a Replace leaves its new item under a staging name", STAGED_ITEM_ERROR],
+    ])("ends the batch when %s, and tells that first", async (_cause, endingError) => {
+      mockBackend({
+        filesystem_transfer_conflicts: () => [],
+        move_path: ({ source }) => {
+          throw source === "C:\\Users\\Music" ? endingError : lockedError(source);
+        },
+      });
+      const pushNotification = vi.fn();
+
+      const { outcome, operation } = await runAsOperation((record) => runMove(record, {
+        sourcePaths: ["C:\\Users\\a.txt", "C:\\Users\\Music", "C:\\Users\\Photos"],
+        destinationDir: "D:\\Archive",
+        pushNotification,
+      }));
+
+      expect(outcome).toBe("failed");
+      expect(moveCalls()).toHaveLength(2);
+      expect(operation.changedFolders).toEqual([]);
+      expect(pushNotification).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        title: "3 of 3 items not moved",
+        message: `${endingError} · ${lockedError("C:\\Users\\a.txt")}`,
+      }));
+    });
+
+    it.each([
+      ["copied to another drive", () => {
+        throw "The transfer was cancelled.";
+      }],
+      ["merged into a folder", () => ({
+        destination: "D:\\Archive\\Photos",
+        merge: {
+          movedItems: [{ sourcePath: "C:\\Users\\Photos\\1.jpg", destinationPath: "D:\\Archive\\Photos\\1.jpg" }],
+          removedFolders: [],
+        },
+        error: "The transfer was cancelled.",
+      })],
+    ])("still tells what failed before a Cancel, counting the folder it stopped while %s and what it left as not moved", async (_step, stopPhotos) => {
+      mockBackend({
+        filesystem_transfer_conflicts: () => [],
+        filesystem_transfer_cancel: () => null,
+        move_path: (payload) => {
+          if (payload.source === "C:\\Users\\a.txt") throw lockedError(payload.source);
+          cancelRunningOperation();
+          return stopPhotos();
+        },
+      });
+      const pushNotification = vi.fn();
+
+      const { outcome, operation } = await runAsOperation((record) => runMove(record, {
+        sourcePaths: ["C:\\Users\\a.txt", "C:\\Users\\Photos", "C:\\Users\\c.txt"],
+        destinationDir: "D:\\Archive",
+        pushNotification,
+      }));
+
+      expect(outcome).toBe("failed");
+      expect(moveCalls()).toHaveLength(2);
+      expect(operation.removedPaths).toEqual([]);
+      expect(pushNotification).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        title: "3 of 3 items not moved",
+        message: lockedError("C:\\Users\\a.txt"),
+      }));
     });
 
     it("stops between items on Cancel and keeps what moved for undo, without a toast", async () => {
@@ -264,6 +374,30 @@ describe("filesystemOperationRunners", () => {
       expect(pushNotification).not.toHaveBeenCalled();
     });
 
+    it("tells why an item failed also when Cancel came meanwhile", async () => {
+      mockBackend({
+        filesystem_transfer_conflicts: () => [],
+        filesystem_transfer_cancel: () => null,
+        move_path: () => {
+          cancelRunningOperation();
+          throw STAGED_ITEM_ERROR;
+        },
+      });
+      const pushNotification = vi.fn();
+
+      const { outcome } = await runAsOperation((record) => runMove(record, {
+        sourcePaths: ["C:\\Users\\Music"],
+        destinationDir: "D:\\Archive",
+        pushNotification,
+      }));
+
+      expect(outcome).toBe("failed");
+      expect(pushNotification).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        title: "Move failed",
+        message: STAGED_ITEM_ERROR,
+      }));
+    });
+
     it("records each item a folder merge moved and the folders it removed", async () => {
       mockBackend({
         filesystem_transfer_conflicts: () => [{ path: "C:\\Users\\Photos", mergesFolders: true }],
@@ -291,6 +425,11 @@ describe("filesystemOperationRunners", () => {
         removedFolders: ["C:\\Users\\Photos"],
       }]);
     });
+  });
+
+  describe("runCopy", () => {
+    // What the backend answers, when nothing else is said: no item copied, left out or failed.
+    const importResult = (parts) => ({ copiedPaths: [], skippedPaths: [], leftOutLinks: [], errors: [], ...parts });
 
     it("copies in one backend call under the operation's job id, with progress, and records no history", async () => {
       let progressDuringCopy;
@@ -298,7 +437,7 @@ describe("filesystemOperationRunners", () => {
         filesystem_transfer_conflicts: () => [],
         import_paths: () => {
           progressDuringCopy = getTabOperations(TAB_ID).running.progress;
-          return { copiedPaths: ["C:\\Archive\\a.txt", "C:\\Archive\\b.txt"], skippedPaths: [], leftOutLinks: [] };
+          return importResult({ copiedPaths: ["C:\\Archive\\a.txt", "C:\\Archive\\b.txt"] });
         },
       });
 
@@ -337,12 +476,11 @@ describe("filesystemOperationRunners", () => {
       expect(invoke).not.toHaveBeenCalledWith("import_paths", expect.anything());
     });
 
-    it("shows its failure under Copy failed, or the title given for an import, without taking focus", async () => {
+    it("shows the failure of a single item under Copy failed, or the title given for an import, without taking focus", async () => {
+      const error = lockedError("D:\\Downloads\\clip.mp4");
       mockBackend({
         filesystem_transfer_conflicts: () => [],
-        import_paths: () => {
-          throw "Access is denied. (os error 5)";
-        },
+        import_paths: () => importResult({ errors: [error] }),
       });
       const pushNotification = vi.fn();
       const copyOptions = { sourcePaths: ["D:\\Downloads\\clip.mp4"], destinationDir: "C:\\Users", pushNotification };
@@ -351,14 +489,53 @@ describe("filesystemOperationRunners", () => {
       const importing = await runAsOperation((record) => runCopy(record, {
         ...copyOptions,
         errorTitle: "Import failed",
+        doneWord: "imported",
         fallbackMessage: "Failed to import dropped items.",
       }));
 
       expect(copy.outcome).toBe("failed");
       expect(importing.outcome).toBe("failed");
       expect(pushNotification.mock.calls).toEqual([
-        [{ title: "Copy failed", message: "Access is denied. (os error 5)", tone: "error", takeFocus: false }],
-        [{ title: "Import failed", message: "Access is denied. (os error 5)", tone: "error", takeFocus: false }],
+        [{ title: "Copy failed", message: error, tone: "error", takeFocus: false }],
+        [{ title: "Import failed", message: error, tone: "error", takeFocus: false }],
+      ]);
+    });
+
+    it("counts the items of several that were not copied, and names each of at most 3 errors once", async () => {
+      const sourcePaths = ["a", "b", "c", "d", "e"].map((name) => `C:\\Users\\${name}.txt`);
+      const goneError = "The destination must be an existing folder.";
+      const pushNotification = vi.fn();
+      const copyFailing = async (answer) => {
+        mockBackend({ filesystem_transfer_conflicts: () => [], import_paths: answer });
+        const { outcome } = await runAsOperation((record) => runCopy(record, {
+          sourcePaths,
+          destinationDir: "C:\\Archive",
+          pushNotification,
+        }));
+        return outcome;
+      };
+
+      const outcomes = [
+        await copyFailing(() => importResult({
+          copiedPaths: ["C:\\Archive\\e.txt"],
+          errors: sourcePaths.slice(0, 4).map(lockedError),
+        })),
+        // The folder went away part way.
+        await copyFailing(() => importResult({
+          copiedPaths: ["C:\\Archive\\b.txt"],
+          errors: [lockedError(sourcePaths[0]), goneError, goneError, goneError],
+        })),
+        // It was gone already, so the whole call fails.
+        await copyFailing(() => {
+          throw goneError;
+        }),
+      ];
+
+      expect(outcomes).toEqual(["failed", "failed", "failed"]);
+      expect(pushNotification.mock.calls.map(([{ title, message }]) => [title, message])).toEqual([
+        ["4 of 5 items not copied", `${sourcePaths.slice(0, 3).map(lockedError).join(" · ")} · and 1 more`],
+        ["4 of 5 items not copied", `${lockedError(sourcePaths[0])} · ${goneError}`],
+        ["5 of 5 items not copied", goneError],
       ]);
     });
 
@@ -369,7 +546,7 @@ describe("filesystemOperationRunners", () => {
       const copyLeavingOut = async (links, sourcePaths = ["C:\\Users\\Documents"]) => {
         mockBackend({
           filesystem_transfer_conflicts: () => [],
-          import_paths: () => ({ copiedPaths: ["D:\\Backup\\Documents"], skippedPaths: [], leftOutLinks: links }),
+          import_paths: () => importResult({ copiedPaths: ["D:\\Backup\\Documents"], leftOutLinks: links }),
         });
         const { outcome } = await runAsOperation((record) => runCopy(record, {
           sourcePaths,
@@ -417,20 +594,20 @@ describe("filesystemOperationRunners", () => {
       ]);
     });
 
-    it("still names the links left out of what a copy did before it failed or was cancelled", async () => {
+    it("still names the links left out when items fail or a Cancel stops the copy, and then counts the picked ones as not copied", async () => {
+      const error = lockedError("C:\\Users\\locked.txt");
       const pushNotification = vi.fn();
-      const copyStoppingAt = async (error, { cancel = false } = {}) => {
+      const copyWith = async (errors, { cancel = false } = {}) => {
         mockBackend({
           filesystem_transfer_conflicts: () => [],
           filesystem_transfer_cancel: () => null,
           import_paths: () => {
             if (cancel) cancelRunningOperation();
-            return {
+            return importResult({
               copiedPaths: ["D:\\Backup\\Documents"],
-              skippedPaths: [],
               leftOutLinks: ["C:\\Users\\Documents\\Old", "C:\\Users\\Old"],
-              error,
-            };
+              errors,
+            });
           },
         });
         const { outcome } = await runAsOperation((record) => runCopy(record, {
@@ -443,8 +620,10 @@ describe("filesystemOperationRunners", () => {
 
       // Naming the link it was given, the warning failed and showed its own error in place of the copy's.
       const outcomes = [
-        await copyStoppingAt("Access is denied. (os error 5)"),
-        await copyStoppingAt("The transfer was cancelled.", { cancel: true }),
+        await copyWith([error]),
+        await copyWith([], { cancel: true }),
+        // What failed before the Cancel is still told.
+        await copyWith([error], { cancel: true }),
       ];
 
       const leftOut = [{
@@ -453,12 +632,9 @@ describe("filesystemOperationRunners", () => {
         tone: "warning",
         takeFocus: false,
       }];
-      expect(outcomes).toEqual(["failed", "cancelled"]);
-      expect(pushNotification.mock.calls).toEqual([
-        leftOut,
-        [{ title: "Copy failed", message: "Access is denied. (os error 5)", tone: "error", takeFocus: false }],
-        leftOut,
-      ]);
+      const failed = [{ title: "2 of 3 items not copied", message: error, tone: "error", takeFocus: false }];
+      expect(outcomes).toEqual(["failed", "cancelled", "failed"]);
+      expect(pushNotification.mock.calls).toEqual([leftOut, failed, leftOut, leftOut, failed]);
     });
 
     it("is cancelled without a toast when Cancel stops the backend copy", async () => {
@@ -467,7 +643,7 @@ describe("filesystemOperationRunners", () => {
         filesystem_transfer_cancel: () => null,
         import_paths: () => {
           cancelRunningOperation();
-          throw "The transfer was cancelled.";
+          return importResult();
         },
       });
       const pushNotification = vi.fn();
