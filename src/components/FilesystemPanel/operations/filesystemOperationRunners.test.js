@@ -292,20 +292,6 @@ describe("filesystemOperationRunners", () => {
       }]);
     });
 
-    it("moves the rest of a selection dropped onto one of its own folders into that folder", async () => {
-      mockBackend({ filesystem_transfer_conflicts: () => [], move_path: movePlainly });
-
-      const { outcome } = await runAsOperation((record) => runMove(record, {
-        sourcePaths: ["C:\\Users\\Photos", "C:\\Users\\a.txt"],
-        destinationDir: "C:\\Users\\Photos",
-      }));
-
-      expect(outcome).toBe("done");
-      expect(moveCalls()).toEqual(["C:\\Users\\a.txt -> C:\\Users\\Photos (fail)"]);
-    });
-  });
-
-  describe("runCopy", () => {
     it("copies in one backend call under the operation's job id, with progress, and records no history", async () => {
       let progressDuringCopy;
       mockBackend({

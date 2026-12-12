@@ -10,6 +10,7 @@ import {
   EXTERNAL_FILESYSTEM_DRAG_START_EVENT,
 } from "../../dndExternalEvents";
 import { uniqueNonEmptyPaths } from "../../../utils/pathSelection";
+import { getPathsToMove } from "./filesystemEntryOperationUtils";
 
 const PENDING_EXTERNAL_DRAG_TTL_MS = 15000;
 
@@ -224,10 +225,17 @@ function useFilesystemDnd({
     return destinationTarget;
   }
 
-  function getActionableSourcePaths(sourcePaths, destinationDir) {
+  function isCopyDrop(event) {
+    return getEventSourceKind(event) === "preview-tab"
+      || copyModifierPressedRef.current
+      || event?.activatorEvent?.ctrlKey === true;
+  }
+
+  function getActionableSourcePaths(sourcePaths, destinationDir, shouldCopy) {
     if (!destinationDir || sourcePaths.length === 0) return [];
 
-    return sourcePaths.filter((sourcePath) => {
+    const transferredPaths = shouldCopy ? sourcePaths : getPathsToMove(sourcePaths, destinationDir);
+    return transferredPaths.filter((sourcePath) => {
       if (!sourcePath || sourcePath === destinationDir) return false;
       const sourceParent = entryParentByPath[sourcePath];
       if (sourceParent && sourceParent === destinationDir) return false;
@@ -271,7 +279,7 @@ function useFilesystemDnd({
       return;
     }
 
-    const actionableSourcePaths = getActionableSourcePaths(sourcePaths, destinationDir);
+    const actionableSourcePaths = getActionableSourcePaths(sourcePaths, destinationDir, isCopyDrop(event));
     setActiveDropDestinationPath(actionableSourcePaths.length > 0 ? destinationDir : "");
   }
 
@@ -285,10 +293,8 @@ function useFilesystemDnd({
     const sourcePaths = resolveDragPathsForEvent(event);
     const destinationTarget = getDestinationTarget(event);
     const destinationDir = destinationTarget.path;
-    const shouldCopy = sourceKind === "preview-tab"
-      || copyModifierPressedRef.current
-      || event?.activatorEvent?.ctrlKey === true;
-    const actionableSourcePaths = getActionableSourcePaths(sourcePaths, destinationDir);
+    const shouldCopy = isCopyDrop(event);
+    const actionableSourcePaths = getActionableSourcePaths(sourcePaths, destinationDir, shouldCopy);
     const canDropIntoDestination = isDestinationDirectory(destinationTarget);
 
     clearDragState();

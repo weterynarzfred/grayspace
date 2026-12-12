@@ -37,8 +37,6 @@ export async function runMovePairs(
   movePairs,
   { conflictPolicy = "fail", recreateFolders = [], removeEmptyFolders = [] } = {},
 ) {
-  // Dropping a selection onto one of its own folders moves the rest into it.
-  const actionablePairs = movePairs.filter((pair) => pair.sourcePath !== pair.destinationDir);
   const movedSourcePaths = [];
   const movedItems = [];
   const removedFolders = [];
@@ -48,7 +46,7 @@ export async function runMovePairs(
   setOperationProgress(operation, {
     kind: "move",
     itemsDone: 0,
-    itemsTotal: actionablePairs.length,
+    itemsTotal: movePairs.length,
     bytesDone: 0,
     bytesTotal: 0,
   });
@@ -57,7 +55,7 @@ export async function runMovePairs(
       await invoke("recreate_folders", { paths: recreateFolders });
       for (const folder of recreateFolders) changedFolders.add(getParentDirectoryPath(folder));
     }
-    for (const pair of actionablePairs) {
+    for (const pair of movePairs) {
       if (operation.cancelRequested) break;
       const moveResult = await invoke("move_path", {
         source: pair.sourcePath,

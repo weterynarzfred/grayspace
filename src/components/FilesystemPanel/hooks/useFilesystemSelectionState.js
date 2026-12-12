@@ -1,4 +1,5 @@
 import { useCallback, useState } from "react";
+import { isInsideOneOf } from "./filesystemEntryOperationUtils";
 import {
   getRangeSelectionPaths,
   sortPathsByEntryOrder,
@@ -30,17 +31,10 @@ export default function useFilesystemSelectionState({
     ));
   }, []);
 
-  const removeSelectionPaths = useCallback((excludedPathSet) => {
-    setSelectedPaths((previousSelection) => (
-      previousSelection.filter((path) => !excludedPathSet.has(path))
-    ));
-    setSelectionAnchorPath((previousAnchorPath) => (
-      excludedPathSet.has(previousAnchorPath) ? "" : previousAnchorPath
-    ));
-    setSelectionFocusPath((previousFocusPath) => (
-      excludedPathSet.has(previousFocusPath) ? "" : previousFocusPath
-    ));
-  }, []);
+  // What a removed folder holds went with it.
+  const removeSelectionPaths = useCallback((removedPathSet) => {
+    keepSelectionWhere((path) => !removedPathSet.has(path) && !isInsideOneOf(path, removedPathSet));
+  }, [keepSelectionWhere]);
 
   // Follows renamed items, and what renamed folders hold, to their new paths. `remap` comes from
   // createPathRemapper.

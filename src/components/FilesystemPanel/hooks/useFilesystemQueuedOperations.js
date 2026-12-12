@@ -9,7 +9,7 @@ import {
 } from "../operations/filesystemOperationQueue";
 import { runCopy, runDelete, runMove } from "../operations/filesystemOperationRunners";
 import { runBulkRename } from "../operations/filesystemRenameRunners";
-import { getPathName } from "./filesystemEntryOperationUtils";
+import { getPathName, getPathsToMove } from "./filesystemEntryOperationUtils";
 
 function describeItems(paths) {
   return paths.length === 1 ? `"${getPathName(paths[0])}"` : `${paths.length} items`;
@@ -23,15 +23,19 @@ function describeTransfer(verb, sourcePaths, destinationDir) {
 // The pane's copies, moves, imports, deletes, bulk renames, undos and redos, run one at a time as
 // operations of its tab (filesystemOperationQueue). Each resolves with the operation's outcome once
 // it ran, or "dropped" when it was taken back before; none rejects, since the runners show their
-// own errors.
+// own errors. A move, undo or redo with nothing to do queues nothing and returns undefined.
 // The runners get only paths, the pane's history key and the window's notification functions:
 // the pane may have remounted by the time its operation runs or finishes.
 export default function useFilesystemQueuedOperations({ tabId, paneKey, openChoice, pushNotification }) {
-  const moveEntries = useCallback((sourcePaths, destinationDir) => enqueueFilesystemOperation(tabId, {
-    label: describeTransfer("Moving", sourcePaths, destinationDir),
-    paneKey,
-    run: (operation) => runMove(operation, { sourcePaths, destinationDir, openChoice, pushNotification }),
-  }), [openChoice, paneKey, pushNotification, tabId]);
+  const moveEntries = useCallback((paths, destinationDir) => {
+    const sourcePaths = getPathsToMove(paths, destinationDir);
+    if (sourcePaths.length === 0) return undefined;
+    return enqueueFilesystemOperation(tabId, {
+      label: describeTransfer("Moving", sourcePaths, destinationDir),
+      paneKey,
+      run: (operation) => runMove(operation, { sourcePaths, destinationDir, openChoice, pushNotification }),
+    });
+  }, [openChoice, paneKey, pushNotification, tabId]);
 
   const copyEntries = useCallback((sourcePaths, destinationDir) => enqueueFilesystemOperation(tabId, {
     label: describeTransfer("Copying", sourcePaths, destinationDir),

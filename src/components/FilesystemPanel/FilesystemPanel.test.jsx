@@ -6254,6 +6254,79 @@ describe("FilesystemPanel", () => {
       ]);
     });
 
+    describe("of a selection that holds an opened folder and what lies in it", () => {
+      // Users with todo.txt in it, and notes.txt beside Users.
+      async function selectUsersAndWhatItHolds(tabId) {
+        renderFilesystemPanel({
+          tabId,
+          paneId: "pane-queue",
+          filesystemState: { currentDrive: "C:\\", currentPath: "C:\\", scrollTop: 0, expandedPaths: ["C:\\Users"] },
+        });
+        const todoButton = await screen.findByRole("button", { name: /todo\.txt/ });
+        fireEvent.click(screen.getByRole("button", { name: /Users/ }));
+        fireEvent.click(todoButton, { ctrlKey: true });
+        fireEvent.click(screen.getByRole("button", { name: /notes\.txt/ }), { ctrlKey: true });
+        expect(getShownSelection()).toEqual(["C:\\Users", "C:\\Users\\todo.txt", "C:\\notes.txt"]);
+      }
+
+      it.each([
+        ["the pane's empty space", "panel:C:\\"],
+        ["a file beside them", "entry:C:\\draft.md"],
+      ])("moves nothing when it is dropped where it is, on %s", async (_target, overId) => {
+        await selectUsersAndWhatItHolds("tab-nested-drop");
+
+        await dropEntry("C:\\notes.txt", overId);
+        await flushPromises();
+
+        expect(getTransferCalls()).toEqual([]);
+      });
+
+      it("keeps the cut when it is pasted where it is, and elsewhere moves the folder with what it holds", async () => {
+        await selectUsersAndWhatItHolds("tab-nested-paste");
+        dispatchFilesystemCommand("filesystem.cut", "pane-queue");
+
+        // Next to the selected file.
+        fireEvent.click(screen.getByRole("button", { name: /draft\.md/ }));
+        dispatchFilesystemCommand("filesystem.paste", "pane-queue");
+        await flushPromises();
+        expect(getTransferCalls()).toEqual([]);
+
+        fireEvent.click(screen.getByRole("button", { name: /Temp/ }));
+        dispatchFilesystemCommand("filesystem.paste", "pane-queue");
+        await waitFor(() => {
+          expect(getTransferCalls()).toEqual(["move C:\\Users -> C:\\Temp", "move C:\\notes.txt -> C:\\Temp"]);
+        });
+      });
+
+      it("copies each of them when it is dropped elsewhere with Ctrl held", async () => {
+        await selectUsersAndWhatItHolds("tab-nested-copy");
+        const drag = {
+          active: { id: "entry:C:\\notes.txt", data: { current: { sourcePath: "C:\\notes.txt" } } },
+          activatorEvent: { ctrlKey: true },
+        };
+
+        dndCallbacks.onDragStart?.(drag);
+        await dndCallbacks.onDragEnd?.({ ...drag, over: { id: "entry:C:\\Temp" } });
+
+        await waitFor(() => {
+          expect(getTransferCalls()).toEqual(["copy C:\\Users, C:\\Users\\todo.txt, C:\\notes.txt -> C:\\Temp"]);
+        });
+      });
+
+      it("selects none of it again once the move is undone", async () => {
+        await selectUsersAndWhatItHolds("tab-nested-undo");
+        await dropEntry("C:\\notes.txt", "entry:C:\\Temp");
+        await waitFor(() => {
+          expect(screen.queryByRole("button", { name: /notes\.txt/ })).not.toBeInTheDocument();
+        });
+
+        dispatchFilesystemCommand("filesystem.undo", "pane-queue");
+
+        expect(await screen.findByRole("button", { name: /todo\.txt/ })).toBeInTheDocument();
+        expect(getShownSelection()).toEqual([]);
+      });
+    });
+
     it("shows the tab's operations in every Filesystem pane of the tab, also in one mounted later, and runs them one after another", async () => {
       const moveGate = gateCommand("move_path");
       const { paneA, paneB } = renderPanesWithPointerOverB("tab-two-panes");

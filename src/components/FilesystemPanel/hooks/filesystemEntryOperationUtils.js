@@ -1,3 +1,5 @@
+import { getParentDirectoryPath, toPathKey } from "../../../utils/pathWatch";
+
 // Only trailing separators are trimmed, not spaces: a name may end in one (made by another
 // program), and paths come from listings, which add none.
 export function getPathName(path) {
@@ -34,6 +36,25 @@ export function joinPath(directoryPath, pathName) {
 
   const separator = trimmedDirectoryPath.includes("\\") ? "\\" : "/";
   return `${trimmedDirectoryPath}${separator}${trimmedPathName}`;
+}
+
+// Whether `path` lies anywhere under one of the folders in `folderSet`. Looks up the folders above
+// the path, instead of comparing it with each of a set that can be a long selection.
+export function isInsideOneOf(path, folderSet) {
+  const folder = getParentDirectoryPath(path);
+  return folder !== "" && (folderSet.has(folder) || isInsideOneOf(folder, folderSet));
+}
+
+// What a move of `paths` into `destinationDir` has to move: not that folder itself, nor what moves
+// along with another one of them (a range selected across an opened folder holds the folder and what
+// it holds), nor what is already there.
+export function getPathsToMove(paths, destinationDir) {
+  const destinationKey = toPathKey(destinationDir);
+  const otherPaths = paths.filter((path) => toPathKey(path) !== destinationKey);
+  const otherPathSet = new Set(otherPaths);
+  return otherPaths.filter((path) => (
+    !isInsideOneOf(path, otherPathSet) && toPathKey(getParentDirectoryPath(path)) !== destinationKey
+  ));
 }
 
 export function resolveDestinationPath(sourcePath, destinationDir, movedResult) {

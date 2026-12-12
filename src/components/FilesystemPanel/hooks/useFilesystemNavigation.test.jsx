@@ -787,6 +787,51 @@ describe("useFilesystemNavigation", () => {
     ]);
   });
 
+  it("moves what a selected folder holds along with it, neither counting it nor asking about its names", async () => {
+    mockFolderMerge(mergeOfThree);
+    interceptInvoke((command, payload) => {
+      // Photos has taken it along.
+      if (command === "move_path" && payload.source === "C:\\Users\\Photos\\a.jpg")
+        throw `'${payload.source}': The system cannot find the file specified. (os error 2)`;
+    });
+    const pushNotification = vi.fn();
+    const result = await renderMergeNavigation(pushNotification);
+
+    let moving;
+    act(() => {
+      // As Shift+click selects them across Photos, opened in the tree.
+      moving = result.current.moveEntries(
+        ["C:\\Users\\Photos", "C:\\Users\\Photos\\a.jpg", "C:\\Users\\notes.txt"],
+        "C:\\Archive",
+      );
+    });
+    const { label } = getTabOperations(tabId).running;
+    let outcome;
+    await act(async () => {
+      outcome = await moving;
+    });
+
+    expect(label).toBe('Moving 2 items to "Archive"');
+    expect(outcome).toBe("done");
+    expect(pushNotification).not.toHaveBeenCalled();
+    expect(invoke).toHaveBeenCalledWith("filesystem_transfer_conflicts", expect.objectContaining({
+      sources: ["C:\\Users\\Photos", "C:\\Users\\notes.txt"],
+    }));
+    expect(getMoveHistoryCalls()).toEqual([
+      "move C:\\Users\\Photos -> C:\\Archive (replace)",
+      "move C:\\Users\\notes.txt -> C:\\Archive (replace)",
+    ]);
+  });
+
+  it("queues no move for a folder dropped onto itself or for items that are there already", async () => {
+    mockTransferFolder();
+    const { result } = await renderTransferNavigation();
+
+    expect(result.current.moveEntries(["C:\\Archive"], "C:\\Archive")).toBeUndefined();
+    expect(result.current.moveEntries(["C:\\Users\\a.txt", "C:\\Users\\b.txt"], "C:\\Users")).toBeUndefined();
+    expect(hasFilesystemOperations(tabId)).toBe(false);
+  });
+
   it("keeps an undo entry for what a merge moved before it failed, and moves nothing after it", async () => {
     mockFolderMerge(() => ({
       destination: "C:\\Archive\\Photos",
