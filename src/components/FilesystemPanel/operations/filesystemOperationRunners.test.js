@@ -81,6 +81,11 @@ describe("filesystemOperationRunners", () => {
       }));
 
       expect(outcome).toBe("done");
+      expect(invoke).toHaveBeenCalledWith("filesystem_transfer_conflicts", {
+        sources: ["C:\\Users\\a.txt", "C:\\Users\\b.txt"],
+        destinationDir: "C:\\Archive",
+        isCopy: false,
+      });
       expect(invoke).toHaveBeenCalledWith("move_path", {
         source: "C:\\Users\\a.txt",
         destinationDir: "C:\\Archive",
@@ -317,6 +322,11 @@ describe("filesystemOperationRunners", () => {
       }));
 
       expect(outcome).toBe("done");
+      expect(invoke).toHaveBeenCalledWith("filesystem_transfer_conflicts", {
+        sources: ["C:\\Users\\a.txt", "C:\\Users\\b.txt"],
+        destinationDir: "C:\\Archive",
+        isCopy: true,
+      });
       expect(invoke.mock.calls.filter(([command]) => command === "import_paths")).toEqual([["import_paths", {
         paths: ["C:\\Users\\a.txt", "C:\\Users\\b.txt"],
         destinationDir: "C:\\Archive",
@@ -398,6 +408,11 @@ describe("filesystemOperationRunners", () => {
           ["C:\\Users\\Me\\Documents\\My Music", "D:\\Music Backup\\2024\\Old", "E:/Shared/Photos/Old"],
           ["C:\\Users\\Me\\Documents\\", "D:\\Music", "D:\\Music Backup\\2024", "E:/Shared/Photos/"],
         ),
+        // A link the copy was given goes by its own name, however it was spelled.
+        await copyLeavingOut(
+          ["C:\\Users\\Me\\Old", "D:/Archive/Photos/"],
+          ["C:\\Users\\Me\\Older", "C:\\Users\\Me\\Old", "D:/Archive/Photos/"],
+        ),
       ];
 
       const leftOut = (count, names) => [{
@@ -406,12 +421,13 @@ describe("filesystemOperationRunners", () => {
         tone: "warning",
         takeFocus: false,
       }];
-      expect(outcomes).toEqual(["done", "done", "done", "done", "done"]);
+      expect(outcomes).toEqual(["done", "done", "done", "done", "done", "done"]);
       expect(pushNotification.mock.calls).toEqual([
         leftOut(1, "Documents\\My Music"),
         leftOut(4, "Documents\\My Music, Documents\\My Pictures, Documents\\My Videos and 1 more"),
         leftOut(2, "A\\build\\cache, B\\build\\cache"),
         leftOut(3, "Documents\\My Music, 2024\\Old, Photos\\Old"),
+        leftOut(2, "Old, Photos"),
       ]);
     });
 
@@ -426,27 +442,31 @@ describe("filesystemOperationRunners", () => {
             return {
               copiedPaths: ["D:\\Backup\\Documents"],
               skippedPaths: [],
-              leftOutLinks: ["C:\\Users\\Documents\\Old"],
+              leftOutLinks: ["C:\\Users\\Documents\\Old", "C:\\Users\\Old"],
               error,
             };
           },
         });
         const { outcome } = await runAsOperation((record) => runCopy(record, {
-          sourcePaths: ["C:\\Users\\Documents", "C:\\Users\\locked.txt"],
+          sourcePaths: ["C:\\Users\\Documents", "C:\\Users\\Old", "C:\\Users\\locked.txt"],
           destinationDir: "D:\\Backup",
           pushNotification,
         }));
         return outcome;
       };
 
+      // Naming the link it was given, the warning failed and showed its own error in place of the copy's.
       const outcomes = [
         await copyStoppingAt("Access is denied. (os error 5)"),
         await copyStoppingAt("The transfer was cancelled.", { cancel: true }),
       ];
 
-      const leftOut = [
-        { title: "Left out 1 link", message: "Documents\\Old can't be followed.", tone: "warning", takeFocus: false },
-      ];
+      const leftOut = [{
+        title: "Left out 2 links",
+        message: "Documents\\Old, Old can't be followed.",
+        tone: "warning",
+        takeFocus: false,
+      }];
       expect(outcomes).toEqual(["failed", "cancelled"]);
       expect(pushNotification.mock.calls).toEqual([
         leftOut,

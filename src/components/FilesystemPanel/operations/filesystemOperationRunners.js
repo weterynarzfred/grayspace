@@ -95,7 +95,7 @@ export async function runMovePairs(
 }
 
 export async function runMove(operation, { sourcePaths, destinationDir, openChoice, pushNotification }) {
-  const resolved = await resolveConflicts(sourcePaths, destinationDir, openChoice, operation);
+  const resolved = await resolveConflicts(sourcePaths, destinationDir, openChoice, operation, { isCopy: false });
   if (!resolved) return "cancelled";
 
   // The move starts now: a rename made while its question was open came before it, one made while
@@ -116,20 +116,21 @@ export async function runMove(operation, { sourcePaths, destinationDir, openChoi
 
 const MAX_LISTED_LINK_NAMES = 3;
 
-// Links inside the copied folders that lead nowhere, to a folder no one may list (like
-// Documents\My Music) or back into what is copied: the copy can't follow them and leaves them out.
-// Each is named by its path from the copied item on (Photos\Old, not just Old): a bare name can't
-// tell apart two links of one name.
+// Links the copy can't follow and leaves out: picked ones and ones inside the copied folders that
+// lead nowhere or to a folder that can't be listed through them (like Documents\My Music), and ones
+// inside that lead back into what is copied. A picked one is named by its name, one inside by its
+// path from the copied item on (Photos\Old, not just Old): a bare name can't tell apart two links of
+// one name.
 function notifyLeftOutLinks(pushNotification, leftOutLinks, sourcePaths) {
   if (leftOutLinks.length === 0) return;
   // The backend spells each from its source as given, and a path from outside, like a paste from
   // another app, may use forward slashes or end in a separator.
-  const withBackslashes = (path) => path.replaceAll("/", "\\");
-  const sourceFolders = sourcePaths.map((path) => withBackslashes(path).replace(/\\+$/, ""));
+  const normalized = (path) => path.replaceAll("/", "\\").replace(/\\+$/, "");
+  const sources = sourcePaths.map(normalized);
   const nameInCopy = (linkPath) => {
-    const path = withBackslashes(linkPath);
-    const sourceFolder = sourceFolders.find((folder) => path.startsWith(`${folder}\\`));
-    return path.slice(sourceFolder.lastIndexOf("\\") + 1);
+    const path = normalized(linkPath);
+    const source = sources.find((sourcePath) => path === sourcePath || path.startsWith(`${sourcePath}\\`));
+    return path.slice(source.lastIndexOf("\\") + 1);
   };
   const names = leftOutLinks.slice(0, MAX_LISTED_LINK_NAMES).map(nameInCopy);
   const remainingCount = leftOutLinks.length - names.length;
@@ -151,7 +152,7 @@ export async function runCopy(operation, {
   errorTitle = "Copy failed",
   fallbackMessage = "Failed to copy item.",
 }) {
-  const resolved = await resolveConflicts(sourcePaths, destinationDir, openChoice, operation);
+  const resolved = await resolveConflicts(sourcePaths, destinationDir, openChoice, operation, { isCopy: true });
   if (!resolved) return "cancelled";
   if (resolved.sourcePaths.length === 0) return "done";
 

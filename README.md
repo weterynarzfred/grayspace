@@ -174,7 +174,7 @@ npm run tauri_dev
   * [x] copying into the same folder keeps both
   * [x] merge folders on Replace (a move removes the source folders it empties and can be undone, also after a cancel or error; a cancelled or failed merge keeps what it already moved or copied, and an item it was about to replace stays in place)
   * [x] operation queue: one per tab, run one at a time (tabs and windows run side by side); a copy, move, paste, drop, delete or bulk rename started while one runs waits its turn, a single rename and new file / folder run at once
-    * name conflicts are asked when the operation starts, against the folder as it is then; the question of one that had to wait names it and leaves the keyboard alone
+    * name conflicts are asked when the operation starts, against the folder as it is then; the question of one that had to wait, or took over a second to find the taken names (a slow network drive), names it and leaves the keyboard alone
     * every filesystem pane of the tab shows a header line: the running operation with its progress and Cancel, then how many wait (hover for the list) and Cancel queued; when the running one fails or is cancelled while others wait, the queue pauses (`Paused · 2 queued`, Resume)
     * `Ctrl+Z` takes back the pane's newest waiting operation, which then never runs; otherwise undo and redo don't wait: they do nothing while an operation runs, and start at once ahead of a paused queue
     * closing a tab or window with operations asks first, then cancels them and waits for the running one to stop, so its cleanup runs (partial copies removed); a tab with operations stays in its window (dragging it to another window or out is refused)

@@ -1,5 +1,5 @@
 use super::super::{
-  copy_across_devices, copy_item, filesystem_transfer_conflicts, move_item, move_whole, ConflictPolicy,
+  copy_across_devices, copy_item, move_item, move_whole, transfer_conflicts, ConflictPolicy,
   MovePathResult, TransferProgress, TRANSFER_CANCELLED_ERROR,
 };
 #[cfg(target_os = "windows")]
@@ -1093,7 +1093,7 @@ fn transfer_conflicts_tell_which_ones_merge_folders() {
   ]);
   let sources = ["photos", "notes.txt", "mixed"].map(|name| path_string(under(&test_root, &format!("source/{name}"))));
 
-  let conflicts = filesystem_transfer_conflicts(sources.to_vec(), path_string(test_root.join("destination")));
+  let conflicts = transfer_conflicts(sources.to_vec(), path_string(test_root.join("destination")), false);
   fs::remove_dir_all(&test_root).expect("should clean up temp root");
 
   let conflicts: Vec<_> = conflicts.into_iter().map(|conflict| (conflict.path, conflict.merges_folders)).collect();

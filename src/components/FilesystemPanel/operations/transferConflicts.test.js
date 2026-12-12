@@ -11,18 +11,21 @@ function createOperation({ label = 'Moving 2 items to "Target"', startsLater = f
 }
 
 const STARTS_NOW = createOperation();
+const MOVING = { isCopy: false };
 
 describe("resolveConflicts", () => {
   it("transfers everything without asking when no names conflict", async () => {
     invoke.mockResolvedValue([]);
     const openChoice = vi.fn();
 
-    const resolved = await resolveConflicts(["C:\\a.txt"], "D:\\Target", openChoice, STARTS_NOW);
+    const resolved = await resolveConflicts(["C:\\a.txt"], "D:\\Target", openChoice, STARTS_NOW, MOVING);
+    await resolveConflicts(["C:\\a.txt"], "D:\\Target", openChoice, STARTS_NOW, { isCopy: true });
 
-    expect(invoke).toHaveBeenCalledWith("filesystem_transfer_conflicts", {
-      sources: ["C:\\a.txt"],
-      destinationDir: "D:\\Target",
-    });
+    // A copy leaves out a link it can't follow, so the backend counts no conflict for one.
+    expect(invoke.mock.calls).toEqual([
+      ["filesystem_transfer_conflicts", { sources: ["C:\\a.txt"], destinationDir: "D:\\Target", isCopy: false }],
+      ["filesystem_transfer_conflicts", { sources: ["C:\\a.txt"], destinationDir: "D:\\Target", isCopy: true }],
+    ]);
     expect(openChoice).not.toHaveBeenCalled();
     expect(resolved).toEqual({ sourcePaths: ["C:\\a.txt"], conflictPolicy: "fail" });
   });
@@ -33,15 +36,15 @@ describe("resolveConflicts", () => {
     const sources = ["C:\\a.txt", "C:\\b.txt"];
 
     openChoice.mockResolvedValueOnce("replace");
-    expect(await resolveConflicts(sources, "D:\\Target", openChoice, STARTS_NOW))
+    expect(await resolveConflicts(sources, "D:\\Target", openChoice, STARTS_NOW, MOVING))
       .toEqual({ sourcePaths: sources, conflictPolicy: "replace" });
 
     openChoice.mockResolvedValueOnce("skip");
-    expect(await resolveConflicts(sources, "D:\\Target", openChoice, STARTS_NOW))
+    expect(await resolveConflicts(sources, "D:\\Target", openChoice, STARTS_NOW, MOVING))
       .toEqual({ sourcePaths: ["C:\\b.txt"], conflictPolicy: "fail" });
 
     openChoice.mockResolvedValueOnce(null);
-    expect(await resolveConflicts(sources, "D:\\Target", openChoice, STARTS_NOW)).toBeNull();
+    expect(await resolveConflicts(sources, "D:\\Target", openChoice, STARTS_NOW, MOVING)).toBeNull();
 
     // An operation that starts at once asks as before: with focus, closed by a click elsewhere.
     // Cancelling the operation withdraws the question.
@@ -72,7 +75,7 @@ describe("resolveConflicts", () => {
     });
     const openChoice = vi.fn(async () => "replace");
 
-    expect(await resolveConflicts(["C:\\a.txt"], "D:\\Target", openChoice, operation)).toBeNull();
+    expect(await resolveConflicts(["C:\\a.txt"], "D:\\Target", openChoice, operation, MOVING)).toBeNull();
     expect(openChoice).not.toHaveBeenCalled();
   });
 
@@ -84,7 +87,7 @@ describe("resolveConflicts", () => {
     const openChoice = vi.fn(async () => "replace");
     const sources = ["C:\\notes.txt", "C:\\Photos"];
 
-    expect(await resolveConflicts(sources, "D:\\Backup", openChoice, STARTS_NOW))
+    expect(await resolveConflicts(sources, "D:\\Backup", openChoice, STARTS_NOW, MOVING))
       .toEqual({ sourcePaths: sources, conflictPolicy: "replace" });
     expect(openChoice).toHaveBeenCalledWith(expect.objectContaining({
       title: "2 items already exist",
@@ -98,7 +101,7 @@ describe("resolveConflicts", () => {
     invoke.mockResolvedValue(["a", "b", "c", "d", "e"].map((name) => ({ path: `C:\\${name}.txt`, mergesFolders: false })));
     const openChoice = vi.fn(async () => null);
 
-    await resolveConflicts(["C:\\a.txt"], "D:\\Target", openChoice, STARTS_NOW);
+    await resolveConflicts(["C:\\a.txt"], "D:\\Target", openChoice, STARTS_NOW, MOVING);
 
     expect(openChoice).toHaveBeenCalledWith(expect.objectContaining({
       title: "5 items already exist",
@@ -113,7 +116,7 @@ describe("resolveConflicts", () => {
     const resolved = await resolveConflicts(["C:\\a.txt"], "D:\\Target", openChoice, createOperation({
       label: 'Copying "a.txt" to "Target"',
       startsLater: true,
-    }));
+    }), { isCopy: true });
 
     expect(resolved).toEqual({ sourcePaths: ["C:\\a.txt"], conflictPolicy: "keep-both" });
     expect(openChoice).toHaveBeenCalledWith(expect.objectContaining({
@@ -121,5 +124,35 @@ describe("resolveConflicts", () => {
       takeFocus: false,
       dismissOnOutside: false,
     }));
+  });
+
+  it.each([
+    ["with the focus after a lookup of a second", 1000, {
+      title: "Item already exists",
+      takeFocus: true,
+      dismissOnOutside: true,
+    }],
+    // It took the focus from a rename box, which committed on blur, and the Enter meant for the box
+    // picked Replace.
+    ["as an operation that waited does after a longer one, when the user may be doing something else", 1001, {
+      title: 'Moving 2 items to "Target": Item already exists',
+      takeFocus: false,
+      dismissOnOutside: false,
+    }],
+  ])("asks %s", async (_case, lookupMs, asked) => {
+    vi.useFakeTimers();
+    try {
+      invoke.mockImplementation(async () => {
+        vi.advanceTimersByTime(lookupMs);
+        return [{ path: "C:\\a.txt", mergesFolders: false }];
+      });
+      const openChoice = vi.fn(async () => "keep-both");
+
+      await resolveConflicts(["C:\\a.txt"], "D:\\Target", openChoice, STARTS_NOW, MOVING);
+
+      expect(openChoice).toHaveBeenCalledWith(expect.objectContaining(asked));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

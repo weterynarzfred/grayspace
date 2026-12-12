@@ -61,7 +61,8 @@ struct TransferProgressPayload {
 pub struct ImportPathsResult {
   pub(super) copied_paths: Vec<String>,
   skipped_paths: Vec<String>,
-  /// Links inside the copied folders that the copy could not follow and left out.
+  /// Links the copy could not follow and left out: ones inside the copied folders (see
+  /// `cannot_follow`), and dead ends it was given (see `dead_end`).
   left_out_links: Vec<String>,
   /// Why the copy stopped part way; what it copied, skipped and left out until then is above.
   error: Option<String>,
@@ -96,7 +97,7 @@ pub(super) struct TransferProgress {
   items_done: usize,
   items_total: usize,
   last_emit: Instant,
-  /// The links a copy left out (see `copy_path_recursive`).
+  /// The links a copy left out (see `copy_path_recursive` and `import_paths_core`).
   left_out_links: Vec<String>,
 }
 
@@ -327,7 +328,8 @@ fn copy_file_with_progress(
 /// inside a folder an empty folder; this copies what it leads to as well, but leaves out a link it
 /// can't follow (see `cannot_follow`) and lists it in `progress.left_out_links`. A move across
 /// drives (`is_copy` false) fails on such a link instead, as it removes the source once copied, and
-/// the link with it.
+/// the link with it; nor can it take a dead end it is given (see `dead_end`), as it makes no links.
+/// A copy leaves that one out before it starts (see `import_paths_core`).
 pub(super) fn copy_path_recursive(
   source_path: &Path,
   destination_path: &Path,
@@ -336,23 +338,19 @@ pub(super) fn copy_path_recursive(
 ) -> Result<(), String> {
   progress.check_cancelled()?;
   if !source_path.is_dir() {
-    return copy_file_with_progress(source_path, destination_path, progress);
+    return copy_file_with_progress(source_path, destination_path, progress)
+      .map_err(|error| dead_end_error(source_path, is_copy).unwrap_or(error));
   }
   if links_into_the_copy(source_path, destination_path) {
-    return Err(format!(
-      "Cannot copy the link '{}': it leads to a folder that holds the copy.",
-      source_path.display()
-    ));
+    return Err(link_error(source_path, is_copy, "it leads to a folder that holds the copy."));
   }
   if loops_back(source_path) {
-    return Err(format!(
-      "Cannot copy the link '{}': it leads back to a folder that holds it.",
-      source_path.display()
-    ));
+    return Err(link_error(source_path, is_copy, "it leads back to a folder that holds it."));
   }
 
   fs::create_dir(destination_path).map_err(|error| path_error(destination_path, error))?;
-  let read_dir = fs::read_dir(source_path).map_err(|error| path_error(source_path, error))?;
+  let read_dir = fs::read_dir(source_path)
+    .map_err(|error| dead_end_error(source_path, is_copy).unwrap_or_else(|| path_error(source_path, error)))?;
   for entry in read_dir {
     let source_entry = entry.map_err(|error| path_error(source_path, error))?;
     let (child_path, child_destination_path) = (source_entry.path(), destination_path.join(source_entry.file_name()));
@@ -365,15 +363,47 @@ pub(super) fn copy_path_recursive(
   Ok(())
 }
 
-/// A link a copy can't follow: one that leads nowhere, to a folder it can't list (as Windows'
-/// compatibility junctions, like Documents\My Music, are made to be), to a folder that holds the
-/// copy, or back to one that holds the link.
+/// A link a copy can't follow: a dead end (see `dead_end`), one to a folder that holds the copy, or
+/// one back to a folder that holds the link.
 pub(super) fn cannot_follow(source_path: &Path, destination_path: &Path) -> bool {
+  // Asked first, so an item that is no link takes one look.
   is_link(source_path)
-    && (fs::metadata(source_path).is_err()
-      || (source_path.is_dir() && fs::read_dir(source_path).is_err())
+    && (dead_end(source_path).is_some()
       || links_into_the_copy(source_path, destination_path)
       || loops_back(source_path))
+}
+
+/// Whether the link at `path` is a dead end: it leads nowhere ("can't be reached"), or to a folder
+/// that "can't be listed through it", as Windows makes its compatibility junctions, like
+/// Documents\My Music, by denying the listing on the link itself. None for anything else.
+fn dead_end(path: &Path) -> Option<&'static str> {
+  if !is_link(path) {
+    return None;
+  }
+  match fs::metadata(path) {
+    Err(_) => Some("can't be reached"),
+    Ok(target) if target.is_dir() && fs::read_dir(path).is_err() => Some("can't be listed through it"),
+    Ok(_) => None,
+  }
+}
+
+/// Why a transfer refuses the link at `path`. A move copies only across drives.
+fn link_error(path: &Path, is_copy: bool, reason: &str) -> String {
+  if is_copy {
+    format!("Cannot copy the link '{}': {reason}", path.display())
+  } else {
+    format!("Cannot move the link '{}' to another drive: {reason}", path.display())
+  }
+}
+
+/// The error for a dead end (see `dead_end`) that names where it leads, or None for any other item.
+/// Asked only once copying the item failed, so the items copied take no extra look, which would
+/// take a round trip each on a network drive.
+fn dead_end_error(path: &Path, is_copy: bool) -> Option<String> {
+  let why = dead_end(path)?;
+  // A relative target is taken from the link's folder; on Windows, absolute drops the '..' in it.
+  let target = std::path::absolute(path.with_file_name(fs::read_link(path).ok()?)).ok()?;
+  Some(link_error(path, is_copy, &format!("it leads to '{}', which {why}.", target.display())))
 }
 
 /// A link to a folder that holds the folder being written: copying it would copy the copy again
@@ -673,18 +703,31 @@ pub(super) fn copy_item(
   Ok(Some(destination_path))
 }
 
+/// Runs off the main thread, as network drives can take a while, and for a copy this follows each
+/// link whose name is taken, wherever it leads.
+#[tauri::command]
+pub async fn filesystem_transfer_conflicts(
+  sources: Vec<String>,
+  destination_dir: String,
+  is_copy: bool,
+) -> Result<Vec<TransferConflict>, String> {
+  tauri::async_runtime::spawn_blocking(move || transfer_conflicts(sources, destination_dir, is_copy))
+    .await
+    .map_err(|error| error.to_string())
+}
+
 /// Source paths whose name is already taken in the destination folder (see
 /// `path_conflicts_with_existing`). Copies into the item's own folder and moves to where the item
-/// already is are not conflicts.
-#[tauri::command]
-pub fn filesystem_transfer_conflicts(sources: Vec<String>, destination_dir: String) -> Vec<TransferConflict> {
+/// already is are not conflicts, nor are dead ends that a copy leaves out (see `import_paths_core`).
+fn transfer_conflicts(sources: Vec<String>, destination_dir: String, is_copy: bool) -> Vec<TransferConflict> {
   let destination_dir_path = PathBuf::from(destination_dir);
   sources
     .into_iter()
     .filter_map(|source| {
       let source_path = Path::new(&source);
       let destination_path = destination_dir_path.join(source_path.file_name()?);
-      let is_conflict = path_conflicts_with_existing(&destination_path, source_path);
+      let is_conflict = path_conflicts_with_existing(&destination_path, source_path)
+        && !(is_copy && dead_end(source_path).is_some());
       let merges_folders = is_folder_merge(source_path, &destination_path);
       is_conflict.then(|| TransferConflict { path: source, merges_folders })
     })
@@ -758,17 +801,35 @@ pub(super) fn import_paths_core(
   if !destination_dir_path.is_dir() {
     return Err("The destination must be an existing folder.".to_string());
   }
-  progress.bytes_total = paths.iter().map(|path| measure_copy(Path::new(path), destination_dir_path, policy)).sum();
+  // Every item given is looked at here and again below, and a look can wait out a network drive, so a
+  // cancel stops both.
+  progress.bytes_total = paths
+    .iter()
+    .take_while(|_| !progress.is_cancelled())
+    .map(|path| measure_copy(Path::new(path), destination_dir_path, policy))
+    .sum();
   progress.emit(true);
 
   let mut result = ImportPathsResult::default();
   for source in paths {
-    match copy_item(Path::new(source), destination_dir_path, policy, progress) {
-      Ok(Some(destination_path)) => result.copied_paths.push(destination_path.to_string_lossy().to_string()),
-      Ok(None) => result.skipped_paths.push(source.clone()),
-      Err(error) => {
-        result.error = Some(error);
-        break;
+    // Not left to copy_item, which a dead end never reaches.
+    if let Err(error) = progress.check_cancelled() {
+      result.error = Some(error);
+      break;
+    }
+    let source_path = Path::new(source);
+    // Left out as one inside a copied folder is, and before anything happens at the destination,
+    // where Replace would send the item of its name to the Recycle Bin with nothing in its place.
+    if dead_end(source_path).is_some() {
+      progress.left_out_links.push(source.clone());
+    } else {
+      match copy_item(source_path, destination_dir_path, policy, progress) {
+        Ok(Some(destination_path)) => result.copied_paths.push(destination_path.to_string_lossy().to_string()),
+        Ok(None) => result.skipped_paths.push(source.clone()),
+        Err(error) => {
+          result.error = Some(error);
+          break;
+        }
       }
     }
     progress.finish_item();
