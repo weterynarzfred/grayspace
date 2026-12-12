@@ -1,6 +1,6 @@
 use super::watcher::{
-  create_filesystem_watcher, remap_path_prefix, restart_watchers_on_path_with,
-  resume_watchers_with, retry_while_handles_close, suspend_watchers_where, watch_state_key,
+  create_filesystem_watcher, create_reporting_watcher, remap_path_prefix, restart_watchers_on_path_with,
+  resume_watchers_with, retry_while_handles_close, start_watch, suspend_watchers_where, watch_state_key,
   ManagedFilesystemWatcher,
 };
 use super::listing::{build_directory_page, filter_entries, read_sorted_directory_entries, ListingSort};
@@ -11,12 +11,12 @@ use super::{
   create_folder, create_text_file, filesystem_get_properties, filesystem_resolve_workspace_folders,
   list_directory, parent_path, rename_path_core,
 };
-use notify::{RecursiveMode, Watcher};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn unique_test_root(prefix: &str) -> PathBuf {
   let unique_id = SystemTime::now()
@@ -846,19 +846,145 @@ fn remap_path_prefix_updates_renamed_folder_and_descendants() {
 
 /// A registered watch on `folder` that holds the folder open, as filesystem_watch_start makes one.
 fn watching(watch_id: &str, folder: &Path) -> (String, ManagedFilesystemWatcher) {
-  let canonical_path = fs::canonicalize(folder).expect("folder should canonicalize");
-  let mut watcher = create_filesystem_watcher(|_| {}).expect("watcher should initialize for test");
-  watcher
-    .watch(&canonical_path, RecursiveMode::NonRecursive)
-    .expect("watcher should watch the folder");
-  (
-    watch_state_key("main", watch_id),
-    ManagedFilesystemWatcher {
-      watcher: Some(watcher),
-      canonical_path,
-      watch_id: watch_id.to_string(),
-    },
-  )
+  let entry = start_watch(watch_id, &folder.to_string_lossy(), |_| create_filesystem_watcher(|_| {}))
+    .expect("should watch the folder");
+  (watch_state_key("main", watch_id), entry)
+}
+
+/// The changes a watch on `path` reports once `change` ran, up to the first that names `last`.
+fn changes_reported_until(path: &Path, change: impl FnOnce(), last: &Path) -> Result<Vec<String>, String> {
+  let (sender, receiver) = mpsc::channel();
+  let _watch = start_watch("watch", &path.to_string_lossy(), |entry| {
+    create_reporting_watcher(entry, move |changed_path| {
+      let _ = sender.send(changed_path);
+    })
+  })?;
+  change();
+  let last = last.to_string_lossy().to_string();
+  let mut reported = Vec::new();
+  while reported.last() != Some(&last) {
+    reported.push(receiver.recv_timeout(Duration::from_secs(5)).map_err(|error| error.to_string())?);
+  }
+  Ok(reported)
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_watch_reports_changes_under_the_folder_as_named_not_where_a_link_leads() {
+  let test_root = unique_test_root("grayspace_watch_through_link");
+  let (music, link) = (test_root.join("Music"), test_root.join("My Music"));
+  fs::create_dir_all(&music).expect("should create folder");
+  fs::write(music.join("song.mp3"), "song").expect("should create file");
+  if !create_junction(&link, &music) {
+    eprintln!("skipped: cannot create a junction here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+  let song = link.join("song.mp3");
+
+  // An edit of a file open in Preview, which `notify` reports only as a modification.
+  let edit_song = || fs::write(music.join("song.mp3"), "new song").expect("should write");
+  let reported = changes_reported_until(&link, edit_song, &song);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert_eq!(reported, Ok(vec![song.to_string_lossy().to_string()]));
+}
+
+/// After a change of case, or a rename undone, the path the watch was asked for leads to its
+/// folder again, and nothing in the app watches that path anew.
+#[cfg(target_os = "windows")]
+#[test]
+fn a_resumed_watch_reports_under_the_path_it_was_asked_for() {
+  let test_root = unique_test_root("grayspace_resume_through_link");
+  let (music, link) = (test_root.join("Music"), test_root.join("My Music"));
+  fs::create_dir_all(music.join("docs")).expect("should create folders");
+  if !create_junction(&link, &music) {
+    eprintln!("skipped: cannot create a junction here");
+    fs::remove_dir_all(&test_root).expect("should clean up temp root");
+    return;
+  }
+  let (sender, receiver) = mpsc::channel();
+  let reporting = move |entry: &ManagedFilesystemWatcher| {
+    let sender = sender.clone();
+    create_reporting_watcher(entry, move |changed_path| {
+      let _ = sender.send(changed_path);
+    })
+  };
+  let docs = link.join("docs");
+  let watch = start_watch("docs", &docs.to_string_lossy(), &reporting).expect("should watch the folder");
+  let old_canonical = watch.canonical_path.clone();
+  let mut watchers = HashMap::from([(watch_state_key("main", "docs"), watch)]);
+
+  let suspended_keys = suspend_watchers_where(&mut watchers, |path| path == old_canonical);
+  retry_while_handles_close(|| fs::rename(music.join("docs"), music.join("Docs"))).expect("should rename");
+  let new_canonical = fs::canonicalize(music.join("Docs")).expect("folder should canonicalize");
+  let remap = |path: &Path| remap_path_prefix(path, &old_canonical, &new_canonical);
+  let resumed = resume_watchers_with(&mut watchers, &suspended_keys, remap, &reporting);
+  fs::write(music.join("Docs").join("notes.txt"), "notes").expect("should write");
+  let reported = receiver.recv_timeout(Duration::from_secs(5)).map_err(|error| error.to_string());
+  drop(watchers);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert_eq!(resumed, ["docs"]);
+  assert_eq!(reported, Ok(docs.join("notes.txt").to_string_lossy().to_string()));
+}
+
+/// Folders this deep are common under node_modules.
+#[cfg(target_os = "windows")]
+#[test]
+fn a_watch_reaches_a_folder_past_max_path() {
+  let test_root = unique_test_root("grayspace_watch_long_path");
+  let folder = (0..6).fold(test_root.clone(), |path, index| path.join(format!("{index}{}", "x".repeat(49))));
+  fs::create_dir_all(&folder).expect("should create folders");
+  let file = folder.join("a.txt");
+
+  let reported = changes_reported_until(&folder, || fs::write(&file, "a").expect("should write"), &file);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  assert!(folder.as_os_str().len() > 260, "the folder should be past MAX_PATH");
+  assert_eq!(reported, Ok(vec![file.to_string_lossy().to_string()]));
+}
+
+/// A pane on C:\ would otherwise relist on every change anywhere on the drive.
+#[test]
+fn a_watch_reports_nothing_from_inside_its_subfolders() {
+  let test_root = unique_test_root("grayspace_watch_not_recursive");
+  fs::create_dir_all(test_root.join("sub")).expect("should create folders");
+  let top = test_root.join("top.txt");
+
+  let write_deep_then_top = || {
+    fs::write(test_root.join("sub").join("deep.txt"), "deep").expect("should write");
+    fs::write(&top, "top").expect("should write");
+  };
+  let reported = changes_reported_until(&test_root, write_deep_then_top, &top);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  let reported = reported.expect("the change at the top should be reported");
+  assert!(!reported.iter().any(|path| path.ends_with("deep.txt")), "reported {reported:?}");
+}
+
+#[test]
+fn start_watch_refuses_anything_but_a_folder() {
+  let test_root = unique_test_root("grayspace_watch_no_folder");
+  let vanishing = test_root.join("vanishing");
+  fs::create_dir_all(&vanishing).expect("should create folders");
+  fs::write(test_root.join("notes.txt"), "notes").expect("should create file");
+
+  let started = ["notes.txt", "gone"].map(|name| {
+    start_watch("watch", &test_root.join(name).to_string_lossy(), |_| create_filesystem_watcher(|_| {}))
+      .map(|entry| entry.watch_id)
+  });
+  // As if the folder were removed once start_watch had looked at it.
+  let vanished = start_watch("watch", &vanishing.to_string_lossy(), |_| {
+    fs::remove_dir(&vanishing).expect("should remove folder");
+    create_filesystem_watcher(|_| {})
+  })
+  .map(|entry| entry.watch_id);
+  fs::remove_dir_all(&test_root).expect("should clean up temp root");
+
+  let refusal = Err("The watcher path must be an existing folder.".to_string());
+  assert_eq!(started, [refusal.clone(), refusal]);
+  assert!(vanished.is_err(), "a watch on a folder gone by then should fail");
 }
 
 #[test]
@@ -911,11 +1037,15 @@ fn resume_watchers_with_watches_again_at_the_remapped_path() {
 
   let suspended_keys =
     suspend_watchers_where(&mut watchers, |path| path.starts_with(&old_canonical));
+  let mut created_with = Vec::new();
   let mut resumed = resume_watchers_with(
     &mut watchers,
     &suspended_keys,
     |path| remap_path_prefix(path, &old_canonical, &new_canonical),
-    |_| create_filesystem_watcher(|_| {}),
+    |entry| {
+      created_with.push((entry.watch_id.clone(), entry.canonical_path.clone(), entry.path.clone()));
+      create_filesystem_watcher(|_| {})
+    },
   );
   let mut watched: Vec<(String, bool, PathBuf)> = watchers
     .into_values()
@@ -925,6 +1055,7 @@ fn resume_watchers_with_watches_again_at_the_remapped_path() {
 
   resumed.sort();
   watched.sort();
+  created_with.sort();
   assert_eq!(resumed, ["folder", "kept"]);
   assert_eq!(
     watched,
@@ -933,6 +1064,15 @@ fn resume_watchers_with_watches_again_at_the_remapped_path() {
       ("kept".to_string(), true, new_canonical.join("kept")),
     ],
     "the watch whose new folder is missing should be removed"
+  );
+  assert_eq!(
+    created_with,
+    [
+      ("folder".to_string(), new_canonical.clone(), old_folder.clone()),
+      ("gone".to_string(), new_canonical.join("gone"), old_folder.join("gone")),
+      ("kept".to_string(), new_canonical.join("kept"), old_folder.join("kept")),
+    ],
+    "each watcher should map the changes at the new folder onto the path its watch was asked for"
   );
 }
 
@@ -974,13 +1114,13 @@ fn restart_watchers_on_path_with_restarts_the_watches_on_the_folder_but_not_insi
     HashMap::from([watching("folder", &folder), watching("child", &folder.join("Trips"))]);
 
   let mut created_for = Vec::new();
-  let restarted = restart_watchers_on_path_with(&mut watchers, &folder_canonical, |watch_id| {
-    created_for.push(watch_id.to_string());
+  let restarted = restart_watchers_on_path_with(&mut watchers, &folder_canonical, |entry| {
+    created_for.push(entry.watch_id.clone());
     create_filesystem_watcher(|_| {})
   });
-  let mut watched: Vec<(String, bool, PathBuf)> = watchers
+  let mut watched: Vec<(String, bool, PathBuf, PathBuf)> = watchers
     .into_values()
-    .map(|entry| (entry.watch_id, entry.watcher.is_some(), entry.canonical_path))
+    .map(|entry| (entry.watch_id, entry.watcher.is_some(), entry.canonical_path, entry.path))
     .collect();
   fs::remove_dir_all(&test_root).expect("should clean up temp root");
 
@@ -990,9 +1130,10 @@ fn restart_watchers_on_path_with_restarts_the_watches_on_the_folder_but_not_insi
   assert_eq!(
     watched,
     [
-      ("child".to_string(), true, folder_canonical.join("Trips")),
-      ("folder".to_string(), true, folder_canonical.clone()),
-    ]
+      ("child".to_string(), true, folder_canonical.join("Trips"), folder.join("Trips")),
+      ("folder".to_string(), true, folder_canonical.clone(), folder.clone()),
+    ],
+    "a watch restarted in place should report under the path it was asked for"
   );
 }
 

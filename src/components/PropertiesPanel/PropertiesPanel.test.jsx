@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import PanelsDndLayer from "../PanelsDndLayer";
 import PropertiesPanel from "./PropertiesPanel";
 import { runInAct, runInAsyncAct } from "../../test/utils/actCallbacks";
-import { advanceTimersBy } from "../../test/utils/timers";
+import { runPendingTimers } from "../../test/utils/timers";
 
 const dndCallbacks = {
   onDragStart: undefined,
@@ -153,7 +153,7 @@ describe("PropertiesPanel", () => {
     expect(screen.getByText("TXT file")).toBeInTheDocument();
   });
 
-  it("reloads properties when watcher emits a matching file change", async () => {
+  it("reloads properties on each watch report that may concern its file, but not another file", async () => {
     let revision = 1;
     invoke.mockImplementation(async (command, payload) => {
       if (command === "filesystem_watch_start" || command === "filesystem_watch_stop")
@@ -195,26 +195,28 @@ describe("PropertiesPanel", () => {
       expect(typeof filesystemWatchCallback).toBe("function");
     });
 
+    const propertiesReads = () => invoke.mock.calls.filter(([command, args]) => (
+      command === "filesystem_get_properties" && args?.path === "C:\\notes.txt"
+    )).length;
+    // Each change runs out the watcher's debounce, so it is taken on its own.
+    const reportChange = async (changedPath) => {
+      await filesystemWatchCallback({ payload: { watchId, changedPath } });
+      await runPendingTimers();
+    };
     vi.useFakeTimers();
     try {
-      await filesystemWatchCallback?.({
-        payload: {
-          watchId,
-          changedPath: "C:\\notes.txt",
-        },
-      });
-      await advanceTimersBy(180);
+      await reportChange("C:\\other.txt");
+      expect(propertiesReads()).toBe(1);
+
+      await reportChange("C:\\notes.txt");
+      expect(propertiesReads()).toBe(2);
+
+      // What a resumed watch reports for the changes it missed while paused: no path.
+      await reportChange("");
+      expect(propertiesReads()).toBe(3);
     } finally {
       vi.useRealTimers();
     }
-
-    await waitFor(() => {
-      expect(
-        invoke.mock.calls.filter(([command, args]) => (
-          command === "filesystem_get_properties" && args?.path === "C:\\notes.txt"
-        )),
-      ).toHaveLength(2);
-    });
   });
 
   it("loads dropped external path into properties panel", async () => {

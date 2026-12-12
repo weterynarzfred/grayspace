@@ -95,9 +95,9 @@ fn rename_groups_with_watchers_paused(
 
 /// Whether a watch on a folder has to pause while the groups run: one on a folder the steps rename
 /// in, so its pane doesn't relist half way through, or one on or inside an item they rename, whose
-/// open handle would make that fail (see `suspend_watchers`). A watch's path never goes through a
-/// file or a link, so only real folders match the second test. Folders are taken as they are
-/// before the batch.
+/// open handle would make that fail (see `suspend_watchers`). A watch's canonical path never goes
+/// through a file or a link, so only real folders match the second test. Folders are taken as they
+/// are before the batch.
 fn affects_watch_on(groups: &[Vec<RenameStep>]) -> impl Fn(&Path) -> bool {
   let mut canonical_folders: HashMap<&Path, Option<PathBuf>> = HashMap::new();
   let mut renamed = HashSet::new();

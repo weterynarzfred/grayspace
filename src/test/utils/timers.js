@@ -7,3 +7,10 @@ export async function advanceTimersBy(ms) {
   });
 }
 
+// Runs the timers set so far, as a debounce, whatever their length.
+export async function runPendingTimers() {
+  await act(async () => {
+    await vi.runOnlyPendingTimersAsync();
+  });
+}
+

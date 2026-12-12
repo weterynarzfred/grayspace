@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { useState } from "react";
+import { runPendingTimers } from "../../test/utils/timers";
 import PanelsDndLayer from "../PanelsDndLayer";
 import PreviewPanel from "./PreviewPanel";
 import {
@@ -350,5 +351,58 @@ describe("PreviewPanel", () => {
         expect.objectContaining({ watchId: expect.any(String) }),
       );
     });
+  });
+
+  it("reloads the preview on each watch report that may concern its file, but not another file", async () => {
+    invoke.mockImplementation(async (command) => {
+      if (command === "filesystem_watch_start" || command === "filesystem_watch_stop") return null;
+      if (command === "preview_read_file") return { kind: "text", content: "preview content", truncated: false };
+      throw new Error(`Unhandled invoke: ${command}`);
+    });
+    // Opened through a folder link: the watch reports changes under the link, as it was asked to.
+    const previewPath = "C:\\Users\\Me\\My Music\\notes.txt";
+    const readCount = () => invoke.mock.calls.filter(([command]) => command === "preview_read_file").length;
+
+    render(
+      <PreviewPanelHarness
+        initialPaneState={createSingleTabPaneState(previewPath, { isEphemeral: false })}
+      />,
+    );
+    await screen.findByTestId("preview-text-content");
+    let watchId = "";
+    await waitFor(() => {
+      const watchStart = invoke.mock.calls.findLast(([command, args]) => (
+        command === "filesystem_watch_start" && args?.path === "C:\\Users\\Me\\My Music"
+      ));
+      watchId = watchStart?.[1]?.watchId ?? "";
+      expect(watchId).toBeTruthy();
+      expect(typeof filesystemWatchCallback).toBe("function");
+    });
+
+    const report = (changedPath) => filesystemWatchCallback({ payload: { watchId, changedPath } });
+    vi.useFakeTimers();
+    try {
+      // Running out the watcher's debounce after a report takes that report on its own.
+      await report("C:\\Users\\Me\\My Music\\other.txt");
+      await runPendingTimers();
+      expect(readCount()).toBe(1);
+
+      await report(previewPath);
+      await runPendingTimers();
+      expect(readCount()).toBe(2);
+
+      // An editor's safe save: a temporary file renamed over the file, within one debounce.
+      await report("C:\\Users\\Me\\My Music\\notes.txt.tmp");
+      await report(previewPath);
+      await runPendingTimers();
+      expect(readCount()).toBe(3);
+
+      // What a resumed watch reports for the changes it missed while paused: no path.
+      await report("");
+      await runPendingTimers();
+      expect(readCount()).toBe(4);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -1,12 +1,11 @@
 use super::super::super::watcher::{
-  create_filesystem_watcher, resume_watchers_with, suspend_watchers_where, watch_state_key,
+  create_filesystem_watcher, resume_watchers_with, start_watch, suspend_watchers_where, watch_state_key,
   ManagedFilesystemWatcher,
 };
 use super::super::TransferProgress;
 use super::{
   affects_watch_on, is_gone, path_after_moves, rename_groups_core, take_back, Failure, GroupOutcome, RenameStep,
 };
-use notify::{RecursiveMode, Watcher};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -110,19 +109,9 @@ fn missing_drive() -> Option<PathBuf> {
 
 /// A registered watch on `folder` that holds the folder open, as filesystem_watch_start makes one.
 fn watching(watch_id: &str, folder: &Path) -> (String, ManagedFilesystemWatcher) {
-  let canonical_path = fs::canonicalize(folder).expect("folder should canonicalize");
-  let mut watcher = create_filesystem_watcher(|_| {}).expect("watcher should initialize for test");
-  watcher
-    .watch(&canonical_path, RecursiveMode::NonRecursive)
-    .expect("watcher should watch the folder");
-  (
-    watch_state_key("main", watch_id),
-    ManagedFilesystemWatcher {
-      watcher: Some(watcher),
-      canonical_path,
-      watch_id: watch_id.to_string(),
-    },
-  )
+  let entry = start_watch(watch_id, &folder.to_string_lossy(), |_| create_filesystem_watcher(|_| {}))
+    .expect("should watch the folder");
+  (watch_state_key("main", watch_id), entry)
 }
 
 #[test]
@@ -675,9 +664,9 @@ fn pauses_the_watches_the_batch_affects_and_resumes_them_where_their_folders_wen
     |watched| path_after_moves(watched, &moves),
     |_| create_filesystem_watcher(|_| {}),
   );
-  let mut watched: Vec<(String, bool, PathBuf)> = watchers
+  let mut watched: Vec<(String, bool, PathBuf, PathBuf)> = watchers
     .into_values()
-    .map(|entry| (entry.watch_id, entry.watcher.is_some(), entry.canonical_path))
+    .map(|entry| (entry.watch_id, entry.watcher.is_some(), entry.canonical_path, entry.path))
     .collect();
   fs::remove_dir_all(&test_root).expect("should clean up temp root");
 
@@ -690,13 +679,14 @@ fn pauses_the_watches_the_batch_affects_and_resumes_them_where_their_folders_wen
   );
   assert_eq!(outcomes, [GroupOutcome::Done, GroupOutcome::Done]);
   assert_eq!(resumed, ["inside renamed", "renamed", "renamed in", "root"]);
+  // Each still reports under the path it was asked for, also one whose folder moved.
   assert_eq!(watched, [
-    ("below renamed in".to_string(), true, under(&root, "C/sub")),
-    ("elsewhere".to_string(), true, root.join("D")),
-    ("inside renamed".to_string(), true, under(&root, "Z/B")),
-    ("renamed".to_string(), true, root.join("Z")),
-    ("renamed in".to_string(), true, root.join("C")),
-    ("root".to_string(), true, root.clone()),
+    ("below renamed in".to_string(), true, under(&root, "C/sub"), under(&test_root, "C/sub")),
+    ("elsewhere".to_string(), true, root.join("D"), test_root.join("D")),
+    ("inside renamed".to_string(), true, under(&root, "Z/B"), under(&test_root, "A/B")),
+    ("renamed".to_string(), true, root.join("Z"), test_root.join("A")),
+    ("renamed in".to_string(), true, root.join("C"), test_root.join("C")),
+    ("root".to_string(), true, root.clone(), test_root.clone()),
   ]);
 }
 
